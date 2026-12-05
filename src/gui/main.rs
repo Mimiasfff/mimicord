@@ -30,7 +30,6 @@ mod token;
 #[path = "token_linux.rs"]
 mod token;
 mod tray;
-#[cfg(windows)]
 mod updatecheck;
 mod video;
 #[cfg(windows)]
@@ -152,13 +151,6 @@ struct GuiApp {
     call: call_dock::CallDock,
     #[cfg(target_os = "linux")]
     call: call_window::CallWindow,
-    /// Update check: receiver until it resolves, then the newer tag (if any).
-    #[cfg(windows)]
-    update_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
-    #[cfg(windows)]
-    update_tag: Option<String>,
-    #[cfg(windows)]
-    update_dismissed: bool,
 }
 
 impl GuiApp {
@@ -168,8 +160,7 @@ impl GuiApp {
         settings.apply(&ctx);
         let images = Images::new(ctx.clone(), rt.clone(), settings.load_images);
         let tray = Tray::new(theme::ICON_RGBA, 256, 256);
-        #[cfg(windows)]
-        let update_rx = (!open_call).then(|| updatecheck::spawn(&rt, &ctx));
+        updatecheck::init(&rt, &ctx, !open_call && settings.check_updates);
         let mut app = Self {
             ctx,
             rt,
@@ -188,12 +179,6 @@ impl GuiApp {
             call: call_dock::CallDock::default(),
             #[cfg(target_os = "linux")]
             call: call_window::CallWindow::default(),
-            #[cfg(windows)]
-            update_rx,
-            #[cfg(windows)]
-            update_tag: None,
-            #[cfg(windows)]
-            update_dismissed: false,
         };
         if open_call {
             #[cfg(windows)]
@@ -295,55 +280,18 @@ impl GuiApp {
             self.ctx.send_viewport_cmd(ViewportCommand::Title(title.to_string()));
         }
     }
-
-    /// A slim bar offering to update to `tag`.
-    #[cfg(windows)]
-    fn update_banner(&mut self, ui: &mut egui::Ui, tag: &str) {
-        let p = theme::p();
-        egui::Panel::top("update_banner")
-            .exact_size(38.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(p.accent).inner_margin(Margin::symmetric(14, 0)))
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new(format!("A new version of Mimicord is available ({tag})."))
-                            .family(semibold())
-                            .color(Color32::WHITE),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new("Later").color(Color32::WHITE)).clicked() {
-                            self.update_dismissed = true;
-                        }
-                        let update = Button::new(RichText::new("Update now").family(semibold()).color(p.accent))
-                            .fill(Color32::WHITE)
-                            .corner_radius(8);
-                        if ui.add(update).clicked() {
-                            if updatecheck::launch_updater() {
-                                self.ctx.send_viewport_cmd(ViewportCommand::Close);
-                            } else {
-                                // No bundled updater (e.g. a dev build): open the releases page.
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(updatecheck::releases_page()));
-                                self.update_dismissed = true;
-                            }
-                        }
-                    });
-                });
-            });
-    }
 }
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_login();
         self.images.pump();
-        #[cfg(windows)]
-        if let Some(rx) = &self.update_rx
-            && let Ok(tag) = rx.try_recv()
-        {
-            self.update_rx = None;
-            self.update_tag = tag;
+        // "Update now"/"Restart now" quit for real, even with close-to-tray on.
+        if updatecheck::take_quit_request() {
+            self.settings.save();
+            self.settings_dirty = false;
+            self.tray = None;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
         let focused = ctx.input(|i| i.focused);
@@ -416,12 +364,7 @@ impl eframe::App for GuiApp {
         }
 
         // "Update available" banner across the top.
-        #[cfg(windows)]
-        if let Some(tag) = self.update_tag.clone()
-            && !self.update_dismissed
-        {
-            self.update_banner(ui, &tag);
-        }
+        updatecheck::banner(ui);
 
         #[cfg(windows)]
         let at_login = matches!(self.screen, Screen::Login(_));

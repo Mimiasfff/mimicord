@@ -44,6 +44,8 @@ pub struct Settings {
     pub collapsed_discord_folders: Vec<String>,
     pub notifications: bool,
     pub sounds: crate::sound::SoundSettings,
+    /// Look for a new release on start-up.
+    pub check_updates: bool,
     pub close_to_tray: bool,
     /// Remember the token (encrypted) between launches.
     pub save_token: bool,
@@ -71,6 +73,7 @@ impl Default for Settings {
             collapsed_discord_folders: Vec::new(),
             notifications: true,
             sounds: crate::sound::SoundSettings::default(),
+            check_updates: true,
             close_to_tray: true,
             save_token: false,
             keybinds: crate::keybinds::defaults(),
@@ -250,6 +253,7 @@ enum SettingsPage {
     Appearance,
     Chat,
     Shortcuts,
+    Updates,
     Account,
 }
 
@@ -277,6 +281,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
             (SettingsPage::Appearance, "Appearance"),
             (SettingsPage::Chat, "Chat"),
             (SettingsPage::Shortcuts, "Shortcuts"),
+            (SettingsPage::Updates, "Updates"),
             (SettingsPage::Account, "Account"),
         ] {
             let active = page == value;
@@ -404,6 +409,15 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                 SettingsPage::Shortcuts => {
                     card(ui, "Keyboard shortcuts", |ui| {
                         crate::keybinds::settings(ui, &mut s.keybinds);
+                    });
+                }
+                SettingsPage::Updates => {
+                    card(ui, "Updates", |ui| {
+                        // The token box's text lives in egui memory, never in settings.json.
+                        let id = ui.make_persistent_id("update_token_draft");
+                        let mut draft = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
+                        crate::updatecheck::settings_ui(ui, &mut s.check_updates, &mut draft);
+                        ui.data_mut(|d| d.insert_temp(id, draft));
                     });
                 }
                 SettingsPage::Account => {
