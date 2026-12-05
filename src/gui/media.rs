@@ -1,0 +1,501 @@
+//! Rich message content: image attachments, file cards, link embeds, GIFs,
+//! stickers, reactions, reply previews and presence dots.
+//!
+//! Images are requested through Discord's media proxy at the size they're
+//! shown (×2 for sharp HiDPI), so a 4000 px photo downloads as ~800 px.
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Margin, Painter, Pos2, Rect, Response,
+    RichText, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2,
+};
+use mimicord::model::{Attachment, Embed, EmbedMedia, Reaction, ReplyTo, StickerItem};
+
+use crate::images::Images;
+use crate::theme::{self, Palette, semibold};
+
+const CDN: &str = "https://cdn.discordapp.com";
+const MAX: Vec2 = Vec2::new(400.0, 300.0);
+
+/// What the current settings allow.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub images: bool,
+    pub animate: bool,
+}
+
+fn fit(w: u32, h: u32, max: Vec2) -> Vec2 {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let s = (max.x / w).min(max.y / h).min(1.0);
+    vec2((w * s).max(32.0), (h * s).max(32.0))
+}
+
+/// Asks Discord's media proxy for a copy at (twice) the displayed size.
+fn resized(url: &str, size: Vec2) -> String {
+    if !(url.contains("media.discordapp.net") || url.contains("images-ext-")) {
+        return url.to_string();
+    }
+    let (w, h) = ((size.x * 2.0).round() as u32, (size.y * 2.0).round() as u32);
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}width={w}&height={h}")
+}
+
+pub fn open(ui: &Ui, url: &str) {
+    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+}
+
+pub fn status_color(p: &Palette, status: &str) -> Color32 {
+    match status {
+        "online" => p.green,
+        "idle" => p.yellow,
+        "dnd" => p.red,
+        _ => p.faint,
+    }
+}
+
+/// Discord-style status badge: dot (online), moon (idle), bar (dnd),
+/// hollow ring (offline / invisible). `ring` should match the background.
+pub fn paint_status(painter: &Painter, c: Pos2, r: f32, status: &str, ring: Color32) {
+    let p = theme::p();
+    let color = status_color(&p, status);
+    painter.circle_filled(c, r + 2.5, ring);
+    painter.circle_filled(c, r, color);
+    match status {
+        "idle" => {
+            painter.circle_filled(c - vec2(r * 0.45, r * 0.45), r * 0.62, ring);
+        }
+        "dnd" => {
+            painter.rect_filled(Rect::from_center_size(c, vec2(r * 1.2, r * 0.42)), 1, ring);
+        }
+        "online" => {}
+        _ => {
+            painter.circle_filled(c, r * 0.45, ring);
+        }
+    }
+}
+
+/// Finds an image for a GIF picker entry or converts a known provider's clip.
+pub fn gif_url(src: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(src).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = url.path();
+    let (base, extension) = path.rsplit_once('.')?;
+    let ext = extension.to_ascii_lowercase();
+    if matches!(ext.as_str(), "gif" | "png" | "webp" | "jpg" | "jpeg") {
+        return Some(src.to_owned());
+    }
+    if !matches!(ext.as_str(), "mp4" | "webm") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let gif_path = if host == "media.tenor.com" {
+        let (id, name) = base.rsplit_once('/')?;
+        let id = id.strip_suffix("AAAPo")?;
+        format!("{id}AAAAC/{name}.gif")
+    } else if host == "giphy.com" || host.ends_with(".giphy.com") {
+        format!("{base}.gif")
+    } else {
+        return None;
+    };
+    url.set_path(&gif_path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn is_video_attachment(a: &Attachment) -> bool {
+    a.content_type.as_deref().is_some_and(|kind| kind.starts_with("video/"))
+        || a.filename.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mov" | "m4v" | "ogv" | "mkv")
+        })
+}
+
+fn is_animated_image_url(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|url| {
+        url.path().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif") || ext.eq_ignore_ascii_case("webp"))
+    })
+}
+
+/// A lazily-loaded image that keeps its aspect ratio and opens full size on click.
+fn picture(ui: &mut Ui, images: &mut Images, look: Look, fetch: &str, full: &str, size: Vec2, animate: bool) -> Response {
+    let response = image_preview(ui, images, look, fetch, size, animate);
+    if response.clicked() {
+        open(ui, full);
+    }
+    response
+}
+
+fn image_preview(ui: &mut Ui, images: &mut Images, look: Look, fetch: &str, size: Vec2, animate: bool) -> Response {
+    let p = theme::p();
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let r = CornerRadius::same(8);
+    ui.painter().rect_filled(rect, r, p.input);
+    let note = |ui: &Ui, text: &str| {
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(12.0), p.faint);
+    };
+    if !look.images {
+        note(ui, "Image (images are off)");
+    } else if let Some(uri) = images.media(fetch, animate) {
+        egui::Image::from_uri(uri).corner_radius(r).show_loading_spinner(false).paint_at(ui, rect);
+    } else if images.failed(fetch) {
+        note(ui, "Image unavailable");
+    } else {
+        note(ui, "Loading…");
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn human_size(b: u64) -> String {
+    match b {
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.0),
+        b => format!("{b} B"),
+    }
+}
+
+pub fn attachment(ui: &mut Ui, images: &mut Images, look: Look, a: &Attachment) {
+    let p = theme::p();
+    if a.is_image() || a.is_gif() {
+        let size = fit(a.width.unwrap_or(400), a.height.unwrap_or(300), MAX);
+        let animated = a.is_gif() || is_animated_image_url(&a.url);
+        let src = if a.proxy_url.is_empty() { &a.url } else { &a.proxy_url };
+        let fetch = if animated && !a.url.is_empty() && !images.failed(&a.url) {
+            a.url.clone()
+        } else if animated {
+            src.clone()
+        } else {
+            resized(src, size)
+        };
+        picture(ui, images, look, &fetch, &a.url, size, animated && look.animate).on_hover_text(&a.filename);
+        return;
+    }
+    if is_video_attachment(a) && !a.url.is_empty() {
+        let size = fit(a.width.unwrap_or(400), a.height.unwrap_or(225), MAX);
+        video_preview(ui, images, look, None, &a.url, &a.url, size);
+        ui.label(RichText::new(&a.filename).small().color(p.muted));
+        return;
+    }
+    // Other files: a card with name and size.
+    Frame::new().fill(p.input).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_max_width(MAX.x);
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(24.0, 30.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(r, 4, p.accent.linear_multiply(0.8));
+            painter.rect_filled(Rect::from_min_size(r.right_top() - vec2(9.0, 0.0), vec2(9.0, 9.0)), 2, p.input);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let link = ui.add(
+                    Label::new(RichText::new(&a.filename).color(p.link).family(semibold()))
+                        .truncate()
+                        .sense(Sense::click()),
+                );
+                if link.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Open / download").clicked() {
+                    open(ui, &a.url);
+                }
+                ui.label(RichText::new(human_size(a.size)).small().color(p.faint));
+            });
+        });
+    });
+}
+
+fn media_src(m: &EmbedMedia) -> &str {
+    m.proxy_url.as_deref().filter(|s| !s.is_empty()).unwrap_or(&m.url)
+}
+
+fn play_overlay(ui: &Ui, rect: Rect) {
+    let c = rect.center();
+    let painter = ui.painter();
+    painter.circle_filled(c, 24.0, Color32::from_black_alpha(170));
+    painter.add(Shape::convex_polygon(
+        vec![c + vec2(-7.0, -10.0), c + vec2(11.0, 0.0), c + vec2(-7.0, 10.0)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+}
+
+fn video_preview(
+    ui: &mut Ui, images: &mut Images, look: Look, preview: Option<&EmbedMedia>,
+    target: &str, source: &str, size: Vec2,
+) {
+    let response = if let Some(image) = preview {
+        image_preview(ui, images, look, &resized(media_src(image), size), size, false)
+    } else {
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        ui.painter().rect_filled(rect, 8, theme::p().input);
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    };
+    let playable = crate::video::supports_preview(source);
+    if response.clicked() {
+        if !playable || crate::video::open(source).is_err() {
+            open(ui, target);
+        }
+    }
+    play_overlay(ui, response.rect);
+    response.on_hover_text(if playable { "Play in Mimicord" } else { "Open video in browser" });
+}
+
+pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed) {
+    let p = theme::p();
+    let page = e.url.as_deref().unwrap_or_default();
+
+    let preview = e.image.as_ref().or(e.thumbnail.as_ref());
+    let video = e.video.as_ref();
+    let video_url = if page.is_empty() { video.map_or("", |media| media.url.as_str()) } else { page };
+    let video_source = video.map_or(video_url, |media| media.url.as_str());
+    // Prefer the actual GIF over a provider's still thumbnail.
+    if e.kind == "gifv" {
+        let (w, h) = preview.or(video).map_or((300, 200), |m| (m.width.unwrap_or(300), m.height.unwrap_or(200)));
+        let size = fit(w, h, MAX);
+        let image_source = video.and_then(|media| gif_url(&media.url))
+            .or_else(|| preview.filter(|media| is_animated_image_url(&media.url)).map(|media| media.url.clone()))
+            .filter(|url| !images.failed(url));
+        if let Some(source) = image_source.filter(|_| look.animate || preview.is_none()) {
+            let full = if video_url.is_empty() { source.as_str() } else { video_url };
+            picture(ui, images, look, &source, full, size, look.animate);
+        } else if let Some(preview) = preview {
+            let full = if video_url.is_empty() { &preview.url } else { video_url };
+            if look.animate && !video_url.is_empty() {
+                video_preview(ui, images, look, Some(preview), video_url, video_source, size);
+            } else {
+                picture(ui, images, look, &resized(media_src(preview), size), full, size, false);
+            }
+        } else if !video_url.is_empty() {
+            video_preview(ui, images, look, None, video_url, video_source, size);
+        }
+        return;
+    }
+    if e.kind == "image" {
+        if let Some(m) = preview {
+            let size = fit(m.width.unwrap_or(400), m.height.unwrap_or(300), MAX);
+            let full = if page.is_empty() { &m.url } else { page };
+            let animated = is_animated_image_url(full) || is_animated_image_url(&m.url);
+            let fetch = if animated && is_animated_image_url(full) && !images.failed(full) {
+                full.to_owned()
+            } else if animated {
+                media_src(m).to_owned()
+            } else {
+                resized(media_src(m), size)
+            };
+            picture(ui, images, look, &fetch, full, size, animated && look.animate);
+        }
+        return;
+    }
+
+    let is_video = (e.kind == "video" || video.is_some()) && !video_url.is_empty();
+    let has_text = e.title.is_some() || e.description.is_some() || e.author.is_some() || e.provider.is_some();
+    if !has_text && preview.is_none() && !is_video {
+        return;
+    }
+    let bar = e
+        .color
+        .filter(|c| *c != 0)
+        .map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8))
+        .unwrap_or(p.selected);
+    let resp = Frame::new()
+        .fill(p.sidebar)
+        .corner_radius(8)
+        .inner_margin(Margin { left: 16, right: 14, top: 10, bottom: 12 })
+        .show(ui, |ui| {
+            ui.set_max_width(MAX.x + 32.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if let Some(pv) = &e.provider
+                && !pv.name.is_empty()
+            {
+                ui.label(RichText::new(&pv.name).small().color(p.muted));
+            }
+            if let Some(a) = &e.author
+                && !a.name.is_empty()
+            {
+                ui.label(RichText::new(&a.name).small().family(semibold()).color(p.strong));
+            }
+            if let Some(t) = &e.title {
+                let resp = ui.add(
+                    Label::new(RichText::new(t).family(semibold()).color(if page.is_empty() { p.strong } else { p.link }))
+                        .wrap()
+                        .sense(Sense::click()),
+                );
+                if !page.is_empty() && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    open(ui, page);
+                }
+            }
+            if let Some(d) = &e.description {
+                let short: String = d.chars().take(350).collect();
+                let more = if d.chars().count() > 350 { "…" } else { "" };
+                ui.add(Label::new(RichText::new(format!("{short}{more}")).color(p.text)).wrap());
+            }
+            if is_video {
+                ui.add_space(4.0);
+                let (w, h) = preview.or(video).map_or((400, 225), |m| (m.width.unwrap_or(400), m.height.unwrap_or(225)));
+                video_preview(ui, images, look, preview, video_url, video_source, fit(w, h, MAX));
+            } else if let Some(m) = &e.image {
+                ui.add_space(4.0);
+                let size = fit(m.width.unwrap_or(400), m.height.unwrap_or(225), MAX);
+                let full = if page.is_empty() { &m.url } else { page };
+                picture(ui, images, look, &resized(media_src(m), size), full, size, false);
+            } else if let Some(t) = &e.thumbnail {
+                ui.add_space(4.0);
+                let size = fit(t.width.unwrap_or(80), t.height.unwrap_or(80), vec2(80.0, 80.0));
+                let full = if page.is_empty() { &t.url } else { page };
+                picture(ui, images, look, &resized(media_src(t), size), full, size, false);
+            }
+        })
+        .response;
+    let r = resp.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(r.min, vec2(4.0, r.height())),
+        CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 },
+        bar,
+    );
+}
+
+pub fn sticker_image_url(id: &str, format_type: u8) -> Option<String> {
+    let extension = match format_type {
+        1 | 2 => "png",
+        4 => "gif",
+        _ => return None,
+    };
+    Some(format!("https://media.discordapp.net/stickers/{id}.{extension}?size=160"))
+}
+
+pub fn sticker(ui: &mut Ui, images: &mut Images, look: Look, s: &StickerItem) {
+    let p = theme::p();
+    let Some(url) = sticker_image_url(&s.id, s.format_type) else {
+        ui.label(RichText::new(format!("[sticker: {}]", s.name)).italics().color(p.faint));
+        return;
+    };
+    let animate = s.format_type == 4 && look.animate;
+    let size = vec2(160.0, 160.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if look.images
+        && let Some(uri) = images.media(&url, animate)
+    {
+        egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, rect);
+    } else {
+        ui.painter().rect_filled(rect, 12, p.input);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, &s.name, FontId::proportional(13.0), p.muted);
+    }
+    resp.on_hover_text(&s.name);
+}
+
+/// The API string Discord wants for a reaction: a unicode emoji, or `name:id`
+/// for a custom one.
+fn reaction_api(r: &Reaction) -> String {
+    match &r.emoji.id {
+        Some(id) => format!("{}:{id}", r.emoji.name.clone().unwrap_or_default()),
+        None => r.emoji.name.clone().unwrap_or_default(),
+    }
+}
+
+/// Draws the reaction chips. Returns the clicked one as (api string, should_add).
+pub fn reactions(ui: &mut Ui, images: &mut Images, look: Look, list: &[Reaction]) -> Option<(String, bool)> {
+    if list.is_empty() {
+        return None;
+    }
+    let p = theme::p();
+    let mut clicked = None;
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for r in list {
+            let (fill, stroke) = if r.me {
+                (p.accent.linear_multiply(0.22), Stroke::new(1.0, p.accent))
+            } else {
+                (p.input, Stroke::new(1.0, p.input))
+            };
+            let name = r.emoji.name.clone().unwrap_or_default();
+            let resp = Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(7, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        let img = match &r.emoji.id {
+                            Some(id) => {
+                                let ext = if r.emoji.animated { "gif" } else { "webp" };
+                                images
+                                    .media(&format!("{CDN}/emojis/{id}.{ext}?size=48"), r.emoji.animated && look.animate)
+                                    .filter(|_| look.images)
+                            }
+                            None => crate::emoji::twemoji_url(&name).and_then(|u| images.media(&u, false)).filter(|_| look.images),
+                        };
+                        match img {
+                            Some(uri) => egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, rect),
+                            None if r.emoji.id.is_none() => {
+                                ui.painter().text(rect.center(), Align2::CENTER_CENTER, &name, FontId::proportional(15.0), p.text);
+                            }
+                            None => {
+                                ui.painter().text(rect.center(), Align2::CENTER_CENTER, ":", FontId::proportional(14.0), p.muted);
+                            }
+                        }
+                        let color = if r.me { p.strong } else { p.muted };
+                        ui.label(RichText::new(r.count.to_string()).small().family(semibold()).color(color));
+                    });
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if r.me { "Click to remove your reaction" } else { "Click to react" });
+            if resp.clicked() {
+                clicked = Some((reaction_api(r), !r.me));
+            }
+        }
+    });
+    clicked
+}
+
+/// The "replying to" line shown above a reply.
+pub fn reply_preview(ui: &mut Ui, r: &ReplyTo, indent: f32) {
+    let p = theme::p();
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        let (rect, _) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::hover());
+        let painter = ui.painter();
+        let stroke = Stroke::new(2.0, p.selected);
+        let (x, y) = (rect.left() + 6.0, rect.bottom());
+        painter.line_segment([pos2(x, y), pos2(x, rect.center().y)], stroke);
+        painter.line_segment([pos2(x, rect.center().y), pos2(rect.right(), rect.center().y)], stroke);
+        ui.label(RichText::new(format!("@{}", r.author.display())).small().family(semibold()).color(p.muted));
+        let snippet: String = r.content.chars().take(90).collect::<String>().replace('\n', " ");
+        let snippet = if snippet.is_empty() { "Click to see attachment".to_string() } else { snippet };
+        ui.add(Label::new(RichText::new(snippet).small().color(p.faint)).truncate());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gif_url, is_animated_image_url, is_video_attachment};
+    use mimicord::model::Attachment;
+
+    #[test]
+    fn converts_tenor_and_giphy_clips_to_gifs() {
+        assert_eq!(
+            gif_url("https://media.tenor.com/abc123AAAPo/cat-dance.mp4").as_deref(),
+            Some("https://media.tenor.com/abc123AAAAC/cat-dance.gif")
+        );
+        assert_eq!(
+            gif_url("https://media.giphy.com/media/xyz/giphy.mp4").as_deref(),
+            Some("https://media.giphy.com/media/xyz/giphy.gif")
+        );
+        assert_eq!(gif_url("https://cdn.discordapp.com/a/b/c.gif").as_deref(), Some("https://cdn.discordapp.com/a/b/c.gif"));
+        assert_eq!(gif_url("https://example.com/video.mp4"), None);
+        assert_eq!(gif_url("https://giphy.com.example.com/video.mp4"), None);
+        assert_eq!(
+            gif_url("https://media.giphy.com/media/xyz/giphy.webm").as_deref(),
+            Some("https://media.giphy.com/media/xyz/giphy.gif")
+        );
+    }
+
+    #[test]
+    fn detects_gifs_with_queries_and_video_attachments_with_missing_metadata() {
+        assert!(is_animated_image_url("https://cdn.discordapp.com/example.GIF?token=example"));
+        let attachment: Attachment = serde_json::from_str(r#"{"filename":"video.WEBM"}"#).unwrap();
+        assert!(is_video_attachment(&attachment));
+        let ordinary: Attachment = serde_json::from_str(r#"{"filename":"image.png"}"#).unwrap();
+        assert!(!is_video_attachment(&ordinary));
+    }
+}

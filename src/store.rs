@@ -1,0 +1,1060 @@
+//! In-memory cache of servers, channels and messages.
+//!
+//! Kept deliberately small: messages are only held for channels you have
+//! opened, and each channel keeps at most `MAX_LIVE` live messages.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::http::PAGE;
+use crate::model::{Channel, Emoji, Message, Presence, Reaction, User, kind, sf};
+
+const MAX_LIVE: usize = 300;
+pub const DM_ID: &str = "@me";
+pub const MEMBER_PAGE_SIZE: usize = 100;
+const MEMBER_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Guild {
+    pub id: String,
+    pub name: String,
+    /// Server icon hash.
+    pub icon: Option<String>,
+    /// Text channels only, in Discord's display order.
+    pub channels: Vec<Channel>,
+    /// Voice channels are separate from text history and the composer.
+    voice_channels: Vec<Channel>,
+    /// Channel category records, keyed by ID.
+    categories: HashMap<String, Channel>,
+}
+
+impl Guild {
+    pub fn category_name(&self, id: &str) -> Option<&str> {
+        self.categories.get(id)?.name.as_deref()
+    }
+
+    pub fn sidebar_channels(&self) -> Vec<&Channel> {
+        let mut channels: Vec<_> = self.channels.iter().chain(&self.voice_channels).collect();
+        if !self.voice_channels.is_empty() {
+            channels.sort_by_cached_key(|channel| server_channel_order(channel, &self.categories));
+        }
+        channels
+    }
+
+    fn sort(&mut self) {
+        if self.id == DM_ID {
+            self.channels.sort_by_cached_key(|c| {
+                std::cmp::Reverse(c.last_message_id.as_deref().map(sf).unwrap_or_else(|| sf(&c.id)))
+            });
+            return;
+        }
+        let cats = &self.categories;
+        self.channels.sort_by_cached_key(|channel| server_channel_order(channel, cats));
+    }
+
+    fn upsert(&mut self, ch: Channel) {
+        if ch.is_obfuscated() {
+            self.channels.retain(|channel| channel.id != ch.id);
+            self.voice_channels.retain(|channel| channel.id != ch.id);
+            self.categories.remove(&ch.id);
+        } else if ch.kind == kind::CATEGORY {
+            self.categories.insert(ch.id.clone(), ch);
+        } else {
+            let channels = if ch.is_voice() {
+                self.channels.retain(|channel| channel.id != ch.id);
+                &mut self.voice_channels
+            } else {
+                self.voice_channels.retain(|channel| channel.id != ch.id);
+                &mut self.channels
+            };
+            if let Some(existing) = channels.iter_mut().find(|channel| channel.id == ch.id) {
+                *existing = ch;
+            } else {
+                channels.push(ch);
+            }
+        }
+    }
+}
+
+fn server_channel_order(channel: &Channel, categories: &HashMap<String, Channel>) -> (bool, i64, Option<String>, bool, i64, u64) {
+    let category = channel.parent_id.as_ref().and_then(|id| categories.get(id));
+    (
+        category.is_some(),
+        category.and_then(|record| record.position).unwrap_or(0),
+        channel.parent_id.clone(),
+        channel.is_voice(),
+        channel.position.unwrap_or(0),
+        sf(&channel.id),
+    )
+}
+
+#[derive(Default)]
+pub struct ServerLayout {
+    pub order: Vec<String>,
+    pub folders: Vec<(String, Vec<String>)>,
+}
+
+impl ServerLayout {
+    fn from_settings(settings: &Value) -> Self {
+        let mut layout = Self::default();
+        for folder in settings["guild_folders"].as_array().into_iter().flatten() {
+            let servers: Vec<_> = folder["guild_ids"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned).collect();
+            layout.order.extend(servers.iter().cloned());
+            if !servers.is_empty() && (folder["id"].is_u64() || folder["id"].is_string()) {
+                let name = folder["name"].as_str().filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned).unwrap_or_else(|| format!("Folder {}", layout.folders.len() + 1));
+                layout.folders.push((name, servers));
+            }
+        }
+        if layout.order.is_empty() {
+            layout.order = settings["guild_positions"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned).collect();
+        }
+        layout
+    }
+}
+
+#[derive(Default)]
+pub struct Store {
+    pub me: Option<User>,
+    premium_type: Option<u64>,
+    pub profiles: HashMap<String, User>,
+    pub friends: HashSet<String>,
+    pub guilds: Vec<Guild>,
+    pub server_layout: ServerLayout,
+    /// Guild ID -> user ID -> current voice or Stage channel.
+    voice_states: HashMap<String, HashMap<String, String>>,
+    pub messages: HashMap<String, VecDeque<Message>>,
+    /// user id -> display name (for rendering mentions)
+    pub users: HashMap<String, String>,
+    /// user id -> avatar hash
+    pub avatars: HashMap<String, String>,
+    /// channel id -> name (for rendering #channel mentions)
+    pub channel_names: HashMap<String, String>,
+    pub unread: HashSet<String>,
+    pub mentioned: HashSet<String>,
+    /// Channels whose full history is already loaded.
+    pub exhausted: HashSet<String>,
+    /// user id -> online status and activity
+    pub presences: HashMap<String, Presence>,
+    /// guild id -> (role id -> role name), for member list group names
+    pub roles: HashMap<String, HashMap<String, String>>,
+    /// Member list of the server channel being viewed (user accounts only).
+    pub member_list: Option<MemberList>,
+    /// channel id -> (user id -> when they last started typing)
+    pub typing: HashMap<String, HashMap<String, std::time::Instant>>,
+    /// guild id -> its custom emojis (id, name, animated)
+    pub guild_emojis: HashMap<String, Vec<CustomEmoji>>,
+    /// guild id -> its custom stickers
+    pub guild_stickers: HashMap<String, Vec<GuildSticker>>,
+}
+
+#[derive(Clone)]
+pub struct CustomEmoji {
+    pub id: String,
+    pub name: String,
+    pub animated: bool,
+    pub available: bool,
+    managed: bool,
+}
+
+impl CustomEmoji {
+    pub fn message_code(&self) -> String {
+        let animated = if self.animated { "a" } else { "" };
+        format!("<{animated}:{}:{}>", self.name, self.id)
+    }
+}
+
+#[derive(Clone)]
+pub struct GuildSticker {
+    pub id: String,
+    pub name: String,
+    /// 1 = PNG, 2 = APNG, 3 = Lottie, 4 = GIF.
+    pub format_type: u8,
+    pub available: bool,
+}
+
+pub enum ListItem {
+    Group { name: String, count: u64 },
+    Member { id: String, name: String, avatar: Option<String> },
+}
+
+pub struct MemberList {
+    guild_id: String,
+    list_id: Option<String>,
+    requested: Instant,
+    // Keep unfilled positions so later updates address their original indices.
+    items: Vec<Option<ListItem>>,
+}
+
+impl MemberList {
+    pub fn items(&self) -> impl Iterator<Item = &ListItem> {
+        self.items.iter().flatten()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items().next().is_none()
+    }
+
+    /// A zero duration indicates that the server has not supplied an initial snapshot.
+    pub fn loading_remaining(&self) -> Option<Duration> {
+        self.list_id.is_none().then(|| MEMBER_LIST_TIMEOUT.saturating_sub(self.requested.elapsed()))
+    }
+}
+
+fn member_range(op: &Value) -> Option<(usize, usize)> {
+    let start = usize::try_from(op["range"][0].as_u64()?).ok()?;
+    let end = usize::try_from(op["range"][1].as_u64()?).ok()?;
+    (start <= end && start < MEMBER_PAGE_SIZE)
+        .then(|| (start, end.min(MEMBER_PAGE_SIZE - 1) + 1))
+}
+
+impl Store {
+    pub fn my_id(&self) -> Option<&str> {
+        self.me.as_ref().map(|u| u.id.as_str())
+    }
+
+    fn remember_user(&mut self, u: &User) {
+        self.users.insert(u.id.clone(), u.display().to_string());
+        let profile = self.profiles.entry(u.id.clone()).or_insert_with(|| u.clone());
+        if !u.username.is_empty() { profile.username.clone_from(&u.username); }
+        if u.bio.is_some() { profile.bio.clone_from(&u.bio); }
+        if u.pronouns.is_some() { profile.pronouns.clone_from(&u.pronouns); }
+        if let Some(hash) = &u.avatar {
+            self.avatars.insert(u.id.clone(), hash.clone());
+        }
+    }
+
+    /// The user a DM is with (first recipient), for showing their avatar.
+    pub fn dm_user<'a>(&self, ch: &'a Channel) -> Option<&'a str> {
+        ch.recipients.first().map(|u| u.id.as_str()).or_else(|| ch.recipient_ids.first().map(String::as_str))
+    }
+
+    fn dms(&mut self) -> &mut Guild {
+        &mut self.guilds[0]
+    }
+
+    pub fn is_dm(&self, channel_id: &str) -> bool {
+        self.guilds.first().is_some_and(|g| g.channels.iter().any(|c| c.id == channel_id))
+    }
+
+    pub fn guild_has_unread(&self, g: &Guild) -> (bool, bool) {
+        let unread = g.channels.iter().any(|c| self.unread.contains(&c.id));
+        let mention = g.channels.iter().any(|c| self.mentioned.contains(&c.id));
+        (unread, mention)
+    }
+
+    /// Give DMs a readable name built from their recipients.
+    fn name_dm(&self, ch: &mut Channel) {
+        if ch.name.as_deref().is_some_and(|n| !n.is_empty()) {
+            return;
+        }
+        let mut names: Vec<String> = ch.recipients.iter().map(|u| u.display().to_string()).collect();
+        for id in &ch.recipient_ids {
+            names.push(self.users.get(id).cloned().unwrap_or_else(|| id.clone()));
+        }
+        ch.name = Some(if names.is_empty() { "Unknown DM".into() } else { names.join(", ") });
+    }
+
+    fn parse_guild(&mut self, v: &Value) -> Option<Guild> {
+        if v["unavailable"].as_bool() == Some(true) {
+            return None;
+        }
+        let id = v["id"].as_str()?.to_string();
+        let name = v["name"]
+            .as_str()
+            .or_else(|| v["properties"]["name"].as_str())
+            .unwrap_or("Unnamed server")
+            .to_string();
+        let icon = v["icon"].as_str().or_else(|| v["properties"]["icon"].as_str()).map(str::to_string);
+        let mut g = Guild { id, name, icon, channels: Vec::new(), voice_channels: Vec::new(), categories: HashMap::new() };
+        let roles: HashMap<String, String> = v["roles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r["id"].as_str()?.to_string(), r["name"].as_str()?.to_string())))
+            .collect();
+        if !roles.is_empty() {
+            self.roles.insert(g.id.clone(), roles);
+        }
+        self.update_guild_expressions(&g.id, v);
+        for pr in v["presences"].as_array().into_iter().flatten() {
+            self.on_presence(pr);
+        }
+        if let Some(states) = v["voice_states"].as_array() {
+            self.voice_states.remove(&g.id);
+            for state in states {
+                self.apply_voice_state(&g.id, state);
+            }
+        }
+        for c in v["channels"].as_array().into_iter().flatten() {
+            if let Ok(ch) = Channel::deserialize(c) {
+                if ch.is_text() && !ch.is_obfuscated() {
+                    self.channel_names.insert(ch.id.clone(), ch.label().to_string());
+                }
+                if ch.is_text() || ch.is_voice() || ch.kind == kind::CATEGORY {
+                    g.upsert(ch);
+                }
+            }
+        }
+        g.sort();
+        Some(g)
+    }
+
+    fn update_guild_expressions(&mut self, guild_id: &str, value: &Value) -> bool {
+        let mut changed = false;
+        if let Some(emojis) = value["emojis"].as_array() {
+            self.guild_emojis.insert(guild_id.to_string(), emojis.iter().filter_map(|emoji| {
+                Some(CustomEmoji {
+                    id: emoji["id"].as_str()?.to_string(),
+                    name: emoji["name"].as_str()?.to_string(),
+                    animated: emoji["animated"].as_bool().unwrap_or(false),
+                    available: emoji["available"].as_bool().unwrap_or(true),
+                    managed: emoji["managed"].as_bool().unwrap_or(false),
+                })
+            }).collect());
+            changed = true;
+        }
+        if let Some(stickers) = value["stickers"].as_array() {
+            self.guild_stickers.insert(guild_id.to_string(), stickers.iter().filter_map(|sticker| {
+                Some(GuildSticker {
+                    id: sticker["id"].as_str()?.to_string(),
+                    name: sticker["name"].as_str()?.to_string(),
+                    format_type: sticker["format_type"].as_u64().unwrap_or(1) as u8,
+                    available: sticker["available"].as_bool().unwrap_or(true),
+                })
+            }).collect());
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn on_guild_expressions(&mut self, value: &Value) -> bool {
+        let Some(id) = value["guild_id"].as_str() else { return false };
+        self.guilds.iter().any(|guild| guild.id == id) && self.update_guild_expressions(id, value)
+    }
+
+    pub fn on_current_user_update(&mut self, user: &Value) -> bool {
+        if let Some(premium) = user.get("premium_type") {
+            self.premium_type = premium.as_u64();
+            return true;
+        }
+        false
+    }
+
+    fn expression_destination(&self, channel_id: &str) -> Option<(&Guild, &Channel)> {
+        self.guilds.iter().find_map(|guild| {
+            guild.channels.iter().find(|channel| channel.id == channel_id)
+                .map(|channel| (guild, channel))
+        })
+    }
+
+    pub fn emoji_catalog(&self, channel_id: &str) -> impl Iterator<Item = (&Guild, impl Iterator<Item = &CustomEmoji>)> {
+        const USE_EXTERNAL_EMOJI: u64 = 1 << 18;
+        let (current, external_allowed) = self.expression_context(channel_id, USE_EXTERNAL_EMOJI);
+        self.expression_sources(current).filter_map(move |guild| {
+            let local = Some(guild.id.as_str()) == current;
+            let entries = self.guild_emojis.get(&guild.id)?.iter().filter(move |emoji| {
+                emoji.available && (local || (external_allowed && (emoji.managed || self.premium_type != Some(0))))
+            });
+            Some((guild, entries))
+        })
+    }
+
+    pub fn sticker_catalog(&self, channel_id: &str) -> impl Iterator<Item = (&Guild, impl Iterator<Item = &GuildSticker>)> {
+        const USE_EXTERNAL_STICKERS: u64 = 1 << 37;
+        let (current, external_allowed) = self.expression_context(channel_id, USE_EXTERNAL_STICKERS);
+        self.expression_sources(current).filter_map(move |guild| {
+            if Some(guild.id.as_str()) != current
+                && (!external_allowed || matches!(self.premium_type, Some(0 | 1)))
+            {
+                return None;
+            }
+            let entries = self.guild_stickers.get(&guild.id)?.iter().filter(|sticker| sticker.available);
+            Some((guild, entries))
+        })
+    }
+
+    fn expression_context(&self, channel_id: &str, permission: u64) -> (Option<&str>, bool) {
+        let Some((guild, channel)) = self.expression_destination(channel_id) else { return (None, false) };
+        if guild.id == DM_ID {
+            return (None, true);
+        }
+        // Discord validates permissions the gateway doesn't supply.
+        let allowed = channel.permissions.as_deref().and_then(|bits| bits.parse::<u64>().ok())
+            .is_none_or(|bits| bits & (permission | (1 << 3)) != 0);
+        (Some(guild.id.as_str()), allowed)
+    }
+
+    fn expression_sources<'a>(&'a self, current: Option<&'a str>) -> impl Iterator<Item = &'a Guild> {
+        self.guilds.iter().find(|guild| Some(guild.id.as_str()) == current).into_iter().chain(
+            self.guilds.iter().filter(move |guild| guild.id != DM_ID && Some(guild.id.as_str()) != current),
+        )
+    }
+
+    pub fn on_ready(&mut self, d: &Value) {
+        self.guild_emojis.clear();
+        self.guild_stickers.clear();
+        self.premium_type = d["user"]["premium_type"].as_u64();
+        self.profiles.clear();
+        self.presences.clear();
+        self.friends.clear();
+        self.server_layout = ServerLayout::from_settings(&d["user_settings"]);
+        self.me = User::deserialize(&d["user"]).ok();
+        if let Some(me) = self.me.clone() {
+            self.remember_user(&me);
+        }
+        for u in d["users"].as_array().into_iter().flatten() {
+            if let Ok(u) = User::deserialize(u) {
+                self.remember_user(&u);
+            }
+        }
+
+        for relationship in d["relationships"].as_array().into_iter().flatten() {
+            self.on_relationship(relationship, false);
+        }
+
+        // A fresh session may have missed events: drop cached messages.
+        self.messages.clear();
+        self.exhausted.clear();
+        self.guilds.clear();
+        self.voice_states.clear();
+        self.guilds.push(Guild {
+            id: DM_ID.into(),
+            name: "Direct Messages".into(),
+            icon: None,
+            channels: Vec::new(),
+            voice_channels: Vec::new(),
+            categories: HashMap::new(),
+        });
+
+        let mut dms = Vec::new();
+        for c in d["private_channels"].as_array().into_iter().flatten() {
+            if let Ok(mut ch) = Channel::deserialize(c)
+                && ch.is_dm() {
+                    for u in &ch.recipients {
+                        self.remember_user(u);
+                    }
+                    self.name_dm(&mut ch);
+                    dms.push(ch);
+                }
+        }
+        self.dms().channels = dms;
+        self.dms().sort();
+
+        for g in d["guilds"].as_array().into_iter().flatten() {
+            if let Some(g) = self.parse_guild(g) {
+                self.guilds.push(g);
+            }
+        }
+
+        for pr in d["presences"].as_array().into_iter().flatten() {
+            self.on_presence(pr);
+        }
+        for pr in d["merged_presences"]["friends"].as_array().into_iter().flatten() {
+            self.on_presence(pr);
+        }
+    }
+
+    pub fn on_server_layout_settings(&mut self, settings: &Value) -> bool {
+        if settings["guild_folders"].is_array() {
+            self.server_layout = ServerLayout::from_settings(settings);
+            return true;
+        }
+        if settings["guild_positions"].is_array() {
+            self.server_layout.order = ServerLayout::from_settings(settings).order;
+            return true;
+        }
+        false
+    }
+
+    pub fn on_relationship(&mut self, relationship: &Value, removed: bool) -> bool {
+        if let Ok(user) = User::deserialize(&relationship["user"]) {
+            self.remember_user(&user);
+        }
+        let Some(id) = relationship["id"].as_str().or_else(|| relationship["user"]["id"].as_str()) else {
+            return false;
+        };
+        if !removed && relationship["type"].as_u64() == Some(1) {
+            self.friends.insert(id.to_owned())
+        } else {
+            self.friends.remove(id)
+        }
+    }
+
+    pub fn voice_users(&self, guild: &str, channel: &str) -> Vec<&str> {
+        let mut names: Vec<_> = self.voice_states.get(guild).into_iter().flatten()
+            .filter(|(_, current)| current.as_str() == channel)
+            .map(|(user, _)| self.users.get(user).map_or("Unknown member", String::as_str))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    pub fn on_voice_state(&mut self, state: &Value) -> bool {
+        let Some(guild) = state["guild_id"].as_str() else { return false };
+        self.apply_voice_state(guild, state)
+    }
+
+    fn apply_voice_state(&mut self, guild: &str, state: &Value) -> bool {
+        let Some(id) = state["user_id"].as_str() else { return false };
+        if let Ok(user) = User::deserialize(&state["member"]["user"]) {
+            self.remember_user(&user);
+        }
+        match state.get("channel_id") {
+            Some(Value::String(channel)) => {
+                self.voice_states.entry(guild.to_owned()).or_default()
+                    .insert(id.to_owned(), channel.clone());
+                true
+            }
+            Some(Value::Null) => self.voice_states.get_mut(guild).is_some_and(|states| states.remove(id).is_some()),
+            _ => false,
+        }
+    }
+
+    /// PRESENCE_UPDATE, and presence objects inside other payloads.
+    pub fn on_presence(&mut self, d: &Value) -> bool {
+        let Some(id) = d["user"]["id"].as_str().or_else(|| d["user_id"].as_str()) else { return false };
+        let id = id.to_string();
+        if let Ok(u) = User::deserialize(&d["user"])
+            && !u.username.is_empty()
+        {
+            self.remember_user(&u);
+        }
+        self.presences.insert(id, Presence::from_json(d));
+        true
+    }
+
+    /// Starts tracking the member list for a server (see GUILD_MEMBER_LIST_UPDATE).
+    pub fn reset_member_list(&mut self, guild_id: Option<&str>) {
+        self.member_list = guild_id.map(|guild_id| MemberList {
+            guild_id: guild_id.to_string(),
+            list_id: None,
+            requested: Instant::now(),
+            items: Vec::new(),
+        });
+    }
+
+    fn list_item(&mut self, guild_id: &str, v: &Value) -> Option<ListItem> {
+        if let Some(g) = v.get("group") {
+            let id = g["id"].as_str().unwrap_or_default();
+            let name = match id {
+                "online" => "Online".to_string(),
+                "offline" => "Offline".to_string(),
+                rid => self.roles.get(guild_id).and_then(|r| r.get(rid)).cloned().unwrap_or_else(|| "Members".into()),
+            };
+            return Some(ListItem::Group { name, count: g["count"].as_u64().unwrap_or(0) });
+        }
+        let m = v.get("member")?;
+        let user = User::deserialize(&m["user"]).ok()?;
+        self.remember_user(&user);
+        if m["presence"].is_object() {
+            self.presences.insert(user.id.clone(), Presence::from_json(&m["presence"]));
+        }
+        let name = m["nick"].as_str().filter(|n| !n.is_empty()).unwrap_or(user.display()).to_string();
+        Some(ListItem::Member { id: user.id.clone(), name, avatar: user.avatar.clone() })
+    }
+
+    /// Applies the list operations Discord sends for the member sidebar.
+    pub fn on_member_list_update(&mut self, d: &Value) -> bool {
+        let (Some(gid), Some(list_id), Some(ops)) =
+            (d["guild_id"].as_str(), d["id"].as_str(), d["ops"].as_array())
+        else { return false };
+        let Some(active) = self.member_list.as_ref().filter(|list| list.guild_id == gid) else {
+            return false;
+        };
+        match active.list_id.as_deref() {
+            Some(active_id) if active_id != list_id => return false,
+            None if !ops.iter().any(|op| {
+                op["op"].as_str() == Some("SYNC") && op["items"].is_array() && member_range(op).is_some()
+            }) => {
+                return false;
+            }
+            _ => {}
+        }
+        let mut list = self.member_list.take().expect("active member list");
+        list.list_id.get_or_insert_with(|| list_id.to_string());
+
+        for op in ops {
+            let index = op["index"].as_u64().and_then(|i| usize::try_from(i).ok());
+            match op["op"].as_str().unwrap_or_default() {
+                "SYNC" => {
+                    if let (Some((start, end)), Some(items)) = (member_range(op), op["items"].as_array()) {
+                        list.items.resize_with(list.items.len().max(end), || None);
+                        let mut items = items.iter();
+                        for slot in &mut list.items[start..end] {
+                            *slot = items.next().and_then(|item| self.list_item(gid, item));
+                        }
+                    }
+                }
+                "INSERT" => {
+                    if let Some(i) = index.filter(|&i| i < MEMBER_PAGE_SIZE) {
+                        list.items.resize_with(list.items.len().max(i), || None);
+                        list.items.insert(i, self.list_item(gid, &op["item"]));
+                        list.items.truncate(MEMBER_PAGE_SIZE);
+                    }
+                }
+                "UPDATE" => {
+                    if let Some(slot) = index.and_then(|i| list.items.get_mut(i)) {
+                        *slot = self.list_item(gid, &op["item"]);
+                    }
+                }
+                "DELETE" => {
+                    if let Some(i) = index.filter(|&i| i < list.items.len()) {
+                        list.items.remove(i);
+                    }
+                }
+                "INVALIDATE" => {
+                    if let Some((start, end)) = member_range(op) {
+                        let end = end.min(list.items.len());
+                        if start < end {
+                            list.items[start..end].fill_with(|| None);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.member_list = Some(list);
+        true
+    }
+
+    fn find_message(&mut self, d: &Value) -> Option<&mut Message> {
+        let (cid, mid) = (d["channel_id"].as_str()?, d["message_id"].as_str()?);
+        self.messages.get_mut(cid)?.iter_mut().rev().find(|m| m.id == mid)
+    }
+
+    /// MESSAGE_REACTION_ADD / MESSAGE_REACTION_REMOVE
+    pub fn on_reaction(&mut self, d: &Value, added: bool) -> bool {
+        let from_me = self.my_id().is_some_and(|me| d["user_id"].as_str() == Some(me));
+        let Ok(emoji) = Emoji::deserialize(&d["emoji"]) else { return false };
+        let Some(m) = self.find_message(d) else { return false };
+        let same = |e: &Emoji| match (&e.id, &emoji.id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => e.name == emoji.name,
+            _ => false,
+        };
+        match m.reactions.iter().position(|r| same(&r.emoji)) {
+            Some(i) if added => {
+                m.reactions[i].count += 1;
+                m.reactions[i].me |= from_me;
+            }
+            Some(i) => {
+                let r = &mut m.reactions[i];
+                r.count = r.count.saturating_sub(1);
+                if from_me {
+                    r.me = false;
+                }
+                if r.count == 0 {
+                    m.reactions.remove(i);
+                }
+            }
+            None if added => m.reactions.push(Reaction { count: 1, me: from_me, emoji }),
+            None => {}
+        }
+        true
+    }
+
+    /// TYPING_START: records that a user is typing in a channel.
+    pub fn on_typing(&mut self, d: &Value) -> bool {
+        let (Some(cid), Some(uid)) = (d["channel_id"].as_str(), d["user_id"].as_str()) else { return false };
+        if self.my_id() == Some(uid) {
+            return false;
+        }
+        if let Ok(member) = User::deserialize(&d["member"]["user"]) {
+            self.remember_user(&member);
+        }
+        self.typing.entry(cid.to_string()).or_default().insert(uid.to_string(), std::time::Instant::now());
+        true
+    }
+
+    /// Names of people typing in a channel right now (typing lasts ~9s).
+    pub fn typing_names(&self, channel_id: &str) -> Vec<String> {
+        let Some(users) = self.typing.get(channel_id) else { return Vec::new() };
+        let mut names: Vec<String> = users
+            .iter()
+            .filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(9))
+            .map(|(id, _)| self.users.get(id).cloned().unwrap_or_else(|| "Someone".into()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Clears a user's typing state once they send (called from insert_message).
+    fn stop_typing(&mut self, channel_id: &str, user_id: &str) {
+        if let Some(u) = self.typing.get_mut(channel_id) {
+            u.remove(user_id);
+        }
+    }
+
+    pub fn clear_reactions(&mut self, d: &Value) -> bool {
+        match self.find_message(d) {
+            Some(m) => {
+                m.reactions.clear();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn on_guild_create(&mut self, d: &Value) -> bool {
+        let Some(g) = self.parse_guild(d) else { return false };
+        match self.guilds.iter_mut().find(|x| x.id == g.id) {
+            Some(_) if !d["channels"].is_array() => return d["emojis"].is_array() || d["stickers"].is_array(),
+            Some(existing) => *existing = g,
+            None => self.guilds.push(g),
+        }
+        true
+    }
+
+    pub fn on_guild_update(&mut self, d: &Value) -> bool {
+        let Some(id) = d["id"].as_str() else { return false };
+        let Some(guild) = self.guilds.iter_mut().find(|guild| guild.id == id) else { return false };
+        if let Some(name) = d["name"].as_str() {
+            guild.name = name.to_string();
+        }
+        let expressions_changed = self.update_guild_expressions(id, d);
+        expressions_changed || d["name"].is_string()
+    }
+
+    pub fn on_guild_delete(&mut self, d: &Value) -> bool {
+        if d["unavailable"].as_bool() == Some(true) {
+            return false; // outage, not a leave
+        }
+        let Some(id) = d["id"].as_str() else { return false };
+        let before = self.guilds.len();
+        self.guilds.retain(|g| g.id == DM_ID || g.id != id);
+        self.guild_emojis.remove(id);
+        self.guild_stickers.remove(id);
+        before != self.guilds.len()
+    }
+
+    pub fn upsert_channel(&mut self, d: &Value) -> bool {
+        let Ok(mut ch) = Channel::deserialize(d) else { return false };
+        if ch.is_dm() {
+            self.name_dm(&mut ch);
+            let dms = self.dms();
+            dms.upsert(ch);
+            dms.sort();
+            return true;
+        }
+        if !(ch.is_text() || ch.is_voice() || ch.kind == kind::CATEGORY) {
+            return false;
+        }
+        if ch.is_obfuscated() {
+            self.channel_names.remove(&ch.id);
+        } else if ch.is_text() {
+            self.channel_names.insert(ch.id.clone(), ch.label().to_string());
+        }
+        let Some(gid) = ch.guild_id.clone() else { return false };
+        let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid) else { return false };
+        g.upsert(ch);
+        g.sort();
+        true
+    }
+
+    pub fn remove_channel(&mut self, d: &Value) -> bool {
+        let Some(id) = d["id"].as_str() else { return false };
+        for g in &mut self.guilds {
+            g.channels.retain(|c| c.id != id);
+            g.voice_channels.retain(|c| c.id != id);
+            if g.categories.remove(id).is_some() {
+                g.sort();
+            }
+        }
+        for states in self.voice_states.values_mut() {
+            states.retain(|_, channel| channel != id);
+        }
+        self.messages.remove(id);
+        true
+    }
+
+    /// Adds a fetched page of history (newest-first, as the API returns it).
+    pub fn add_history(&mut self, channel_id: &str, msgs: Vec<Message>, older: bool) {
+        for m in &msgs {
+            self.remember_user(&m.author);
+        }
+        if msgs.len() < PAGE {
+            self.exhausted.insert(channel_id.to_string());
+        } else if !older {
+            self.exhausted.remove(channel_id);
+        }
+        let q = self.messages.entry(channel_id.to_string()).or_default();
+        if older {
+            for m in msgs {
+                q.push_front(m);
+            }
+        } else {
+            let mut fresh: VecDeque<Message> = msgs.into_iter().rev().collect();
+            // Keep live messages that arrived while the request was in flight.
+            let newest = fresh.back().map(|m| sf(&m.id)).unwrap_or(0);
+            fresh.extend(q.drain(..).filter(|m| sf(&m.id) > newest));
+            *q = fresh;
+        }
+    }
+
+    /// Inserts (or replaces) a live message. Returns true if it's new.
+    pub fn insert_message(&mut self, m: Message) -> bool {
+        self.remember_user(&m.author);
+        for u in &m.mentions {
+            self.remember_user(u);
+        }
+        let cid = m.channel_id.clone();
+        self.stop_typing(&cid, &m.author.id);
+
+        if let Some(dm) = self.guilds.first_mut().and_then(|g| g.channels.iter_mut().find(|c| c.id == cid)) {
+            dm.last_message_id = Some(m.id.clone());
+            self.guilds[0].sort();
+        }
+
+        let Some(q) = self.messages.get_mut(&cid) else { return true };
+        if let Some(existing) = q.iter_mut().rev().find(|x| x.id == m.id) {
+            *existing = m;
+            return false;
+        }
+        q.push_back(m);
+        if q.len() > MAX_LIVE {
+            q.pop_front();
+            self.exhausted.remove(&cid);
+        }
+        true
+    }
+
+    pub fn update_message(&mut self, d: &Value) -> bool {
+        let (Some(cid), Some(id)) = (d["channel_id"].as_str(), d["id"].as_str()) else { return false };
+        let Some(q) = self.messages.get_mut(cid) else { return false };
+        let Some(m) = q.iter_mut().rev().find(|m| m.id == id) else { return false };
+        if let Some(c) = d["content"].as_str() {
+            m.content = c.to_string();
+        }
+        if let Some(e) = d["edited_timestamp"].as_str() {
+            m.edited_timestamp = Some(e.to_string());
+        }
+        if let Ok(full) = Message::deserialize(d) {
+            m.attachments = full.attachments;
+            m.embeds = full.embeds;
+        }
+        true
+    }
+
+    pub fn delete_messages(&mut self, cid: &str, ids: &[&str]) -> bool {
+        let Some(q) = self.messages.get_mut(cid) else { return false };
+        let before = q.len();
+        q.retain(|m| !ids.contains(&m.id.as_str()));
+        before != q.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": "c", "content": id,
+            "author": { "id": "u", "username": "u" }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn history_pages_and_live_messages_stay_ordered() {
+        let mut s = Store::default();
+        // API returns newest first.
+        s.add_history("c", vec![msg("5"), msg("4")], false);
+        s.insert_message(msg("6"));
+        s.insert_message(msg("6")); // duplicate from gateway echo
+        s.add_history("c", vec![msg("3"), msg("2")], true);
+        let ids: Vec<&str> = s.messages["c"].iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["2", "3", "4", "5", "6"]);
+        assert!(s.exhausted.contains("c"));
+    }
+
+    #[test]
+    fn member_snapshots_accept_scoped_lists_without_mixing_streams() {
+        use serde_json::json;
+
+        let mut store = Store::default();
+        store.reset_member_list(Some("g"));
+        assert!(store.member_list.as_ref().unwrap().loading_remaining().is_some());
+
+        assert!(!store.on_member_list_update(&json!({
+            "guild_id": "g", "id": "everyone",
+            "ops": [{"op": "UPDATE", "index": 0, "item": {"group": {"id": "online", "count": 10}}}]
+        })));
+        assert!(store.on_member_list_update(&json!({
+            "guild_id": "g", "id": "scoped-list",
+            "ops": [{"op": "SYNC", "range": [5, 99], "items": [
+                {"member": {"user": {"id": "one", "username": "First"}}},
+                {},
+                {"member": {"user": {"id": "two", "username": "Second"}}}
+            ]}]
+        })));
+        assert!(!store.on_member_list_update(&json!({
+            "guild_id": "g", "id": "everyone",
+            "ops": [{"op": "SYNC", "range": [0, 99], "items": []}]
+        })));
+        assert!(store.on_member_list_update(&json!({
+            "guild_id": "g", "id": "scoped-list",
+            "ops": [
+                {"op": "INVALIDATE", "range": [5, 6]},
+                {"op": "UPDATE", "index": 7, "item": {"member": {"user": {"id": "two", "username": "Updated"}}}}
+            ]
+        })));
+
+        let list = store.member_list.as_ref().unwrap();
+        assert!(list.loading_remaining().is_none());
+        let mut items = list.items();
+        assert!(matches!(items.next(), Some(ListItem::Member { id, name, .. }) if id == "two" && name == "Updated"));
+        assert!(items.next().is_none());
+    }
+
+    #[test]
+    fn voice_and_stage_channels_appear_in_sidebar_without_entering_text_history() {
+        use serde_json::json;
+
+        let mut store = Store::default();
+        assert!(store.on_guild_create(&json!({
+            "id": "1", "channels": [
+                {"id": "10", "type": 4, "name": "General"},
+                {"id": "20", "type": 0, "name": "Chat", "parent_id": "10"},
+                {"id": "30", "type": 2, "name": "Voice", "parent_id": "10"},
+                {"id": "40", "type": 13, "name": "Stage", "parent_id": "10"}
+            ]
+        })));
+        let guild = &store.guilds[0];
+        assert_eq!(guild.channels.len(), 1);
+        assert_eq!(guild.sidebar_channels().iter().map(|channel| channel.id.as_str()).collect::<Vec<_>>(), ["20", "30", "40"]);
+
+        assert!(store.upsert_channel(&json!({
+            "id": "30", "guild_id": "1", "type": 2, "name": "Voice renamed", "parent_id": "10"
+        })));
+        assert_eq!(store.guilds[0].sidebar_channels()[1].label(), "Voice renamed");
+        assert!(!store.on_guild_create(&json!({"id": "1", "unavailable": true})));
+        assert_eq!(store.guilds[0].sidebar_channels().len(), 3);
+        assert!(store.remove_channel(&json!({"id": "30"})));
+        assert_eq!(store.guilds[0].sidebar_channels().len(), 2);
+    }
+
+    #[test]
+    fn voice_sidebar_respects_visibility_and_tracks_participant_moves() {
+        use serde_json::json;
+
+        let mut store = Store::default();
+        assert!(store.on_guild_create(&json!({
+            "id": "1", "channels": [
+                {"id": "10", "type": 2, "name": "Talk"},
+                {"id": "20", "type": 2, "name": "Private", "flags": 131072},
+                {"id": "30", "type": 13, "name": "Stage"}
+            ],
+            "voice_states": [
+                {"user_id": "100", "channel_id": "10", "member": {"user": {"id": "100", "username": "Alex"}}}
+            ]
+        })));
+        assert_eq!(store.guilds[0].sidebar_channels().len(), 2);
+        assert_eq!(store.voice_users("1", "10"), ["Alex"]);
+        assert!(store.on_voice_state(&json!({"guild_id":"1", "user_id":"100", "channel_id":"30"})));
+        assert!(store.voice_users("1", "10").is_empty());
+        assert_eq!(store.voice_users("1", "30"), ["Alex"]);
+        assert!(store.on_voice_state(&json!({"guild_id":"1", "user_id":"100", "channel_id":null})));
+        assert!(store.voice_users("1", "30").is_empty());
+        assert!(store.upsert_channel(&json!({"guild_id":"1", "id":"30", "type":13, "flags":131072})));
+        assert_eq!(store.guilds[0].sidebar_channels().len(), 1);
+        assert!(store.upsert_channel(&json!({"guild_id":"1", "id":"30", "type":13, "name":"Stage"})));
+        assert_eq!(store.guilds[0].sidebar_channels().len(), 2);
+    }
+
+    #[test]
+    fn expression_catalog_follows_destination_permissions_and_account_plan() {
+        use serde_json::json;
+
+        let mut store = Store::default();
+        store.on_ready(&json!({
+            "user": {"id":"1","username":"me","premium_type":3},
+            "private_channels": [
+                {"id":"dm","type":1,"recipients":[{"id":"2","username":"friend"}]},
+                {"id":"group","type":3,"name":"Group"}
+            ],
+            "guilds": [
+                {"id":"source","channels":[{"id":"local","type":0}],
+                 "emojis":[{"id":"wave","name":"wave","animated":true},
+                           {"id":"disabled","name":"disabled","available":false}],
+                 "stickers":[{"id":"happy","name":"happy"},
+                             {"id":"disabled","name":"disabled","available":false}]},
+                {"id":"destination","channels":[{"id":"allowed","type":0,"permissions":"137439215616"},
+                                                 {"id":"blocked","type":0,"permissions":"0"}],
+                 "emojis":[{"id":"local_wave","name":"wave"}],
+                 "stickers":[{"id":"local_happy","name":"happy"}]}
+            ]
+        }));
+        let emojis = |store: &Store, channel| store.emoji_catalog(channel).flat_map(|(_, entries)| entries)
+            .map(CustomEmoji::message_code).collect::<Vec<_>>();
+        let stickers = |store: &Store, channel| store.sticker_catalog(channel).flat_map(|(_, entries)| entries)
+            .map(|sticker| sticker.id.clone()).collect::<Vec<_>>();
+
+        assert_eq!(emojis(&store, "allowed"), ["<:wave:local_wave>", "<a:wave:wave>"]);
+        assert_eq!(stickers(&store, "allowed"), ["local_happy", "happy"]);
+        assert_eq!(emojis(&store, "blocked"), ["<:wave:local_wave>"]);
+        assert_eq!(stickers(&store, "blocked"), ["local_happy"]);
+        assert_eq!(emojis(&store, "dm"), ["<a:wave:wave>", "<:wave:local_wave>"]);
+        assert_eq!(stickers(&store, "group"), ["happy", "local_happy"]);
+
+        assert!(store.on_current_user_update(&json!({"premium_type":1})));
+        assert!(!emojis(&store, "dm").is_empty());
+        assert!(stickers(&store, "dm").is_empty());
+        assert!(store.on_current_user_update(&json!({"premium_type":0})));
+        assert!(emojis(&store, "dm").is_empty());
+        assert_eq!(stickers(&store, "local"), ["happy"]);
+        assert_eq!(emojis(&store, "local"), ["<a:wave:wave>"]);
+
+        assert!(store.on_guild_expressions(&json!({"guild_id":"source","emojis":[]})));
+        assert!(emojis(&store, "local").is_empty());
+        assert_eq!(stickers(&store, "local"), ["happy"]);
+        assert!(store.on_guild_delete(&json!({"id":"source"})));
+        assert!(!store.guild_stickers.contains_key("source"));
+    }
+
+    #[test]
+    fn ready_data_retains_profile_friends_and_server_order() {
+        use serde_json::json;
+
+        let mut store = Store::default();
+        store.on_ready(&json!({
+            "user": {"id":"1","username":"me"},
+            "users": [{"id":"2","username":"alex","bio":"Hello","pronouns":"they/them"}],
+            "relationships": [{"id":"2","type":1,"user":{"id":"2","username":"alex"}}],
+            "user_settings": {"guild_folders":[{"id":null,"guild_ids":["40"]},{"id":"99","name":"Games","guild_ids":["20","30"]}]}
+        }));
+        assert_eq!(store.profiles["2"].bio.as_deref(), Some("Hello"));
+        assert_eq!(store.profiles["2"].pronouns.as_deref(), Some("they/them"));
+        assert!(store.friends.contains("2"));
+        assert_eq!(store.server_layout.order, ["40", "20", "30"]);
+        assert_eq!(store.server_layout.folders[0].1, ["20", "30"]);
+        assert!(store.on_relationship(&json!({"id":"2"}), true));
+        assert!(!store.friends.contains("2"));
+    }
+
+    #[test]
+    fn category_metadata_tracks_renames_and_deletion() {
+        use serde_json::json;
+
+        let mut store = Store::default();
+        assert!(store.on_guild_create(&json!({
+            "id": "g", "name": "Server", "channels": [
+                {"id": "10", "type": 4, "name": "General", "position": 5},
+                {"id": "20", "type": 0, "name": "Chat", "parent_id": "10"}
+            ]
+        })));
+        assert_eq!(store.guilds[0].category_name("10"), Some("General"));
+        assert!(store.upsert_channel(&json!({
+            "id": "10", "guild_id": "g", "type": 4, "name": "Renamed", "position": 5
+        })));
+        assert_eq!(store.guilds[0].category_name("10"), Some("Renamed"));
+        assert!(store.remove_channel(&json!({"id": "10"})));
+        assert_eq!(store.guilds[0].category_name("10"), None);
+        assert_eq!(store.guilds[0].channels[0].id, "20");
+    }
+}

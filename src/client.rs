@@ -1,0 +1,521 @@
+//! The UI-independent Discord client: owns the cache, reacts to gateway
+//! events and runs REST requests in the background.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::http::{FavoriteGif, Http};
+use crate::model::{Message, Presence, User};
+
+/// A small avatar image URL for a user (their avatar, or Discord's default).
+pub fn avatar_cdn(u: &User) -> String {
+    match &u.avatar {
+        Some(hash) => format!("https://cdn.discordapp.com/avatars/{}/{}.png?size=64", u.id, hash),
+        None => {
+            let idx = (crate::model::sf(&u.id) >> 22) % 6;
+            format!("https://cdn.discordapp.com/embed/avatars/{idx}.png")
+        }
+    }
+}
+use crate::store::{DM_ID, MEMBER_PAGE_SIZE, Store};
+
+/// Discord's upload limit for accounts without Nitro.
+pub const MAX_UPLOAD: u64 = 10 * 1024 * 1024;
+
+pub enum AppEvent {
+    Dispatch { t: String, d: Value },
+    Conn(String),
+    Fatal(String),
+    History { channel_id: String, older: bool, result: Result<Vec<Message>, String> },
+    Sent { content: String, result: Result<Message, String> },
+    Gifs(Result<Vec<FavoriteGif>, String>),
+    /// A background action (edit, delete, react) failed; show the reason.
+    ActionFailed(String),
+}
+
+/// A message the UI should notify about (DM or mention while unfocused).
+#[derive(Clone)]
+pub struct Notification {
+    pub author: String,
+    pub body: String,
+    pub channel_id: String,
+    pub is_dm: bool,
+    /// The sender's avatar image URL (so each toast shows the right person).
+    pub avatar_url: String,
+    /// For a server message: "#channel · Server"; None for a DM.
+    pub context: Option<String>,
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Event sender that can also wake the UI thread (needed by the GUI, which
+/// sleeps until something happens).
+#[derive(Clone)]
+pub struct EventTx {
+    tx: UnboundedSender<AppEvent>,
+    wake: Option<Wake>,
+}
+
+impl EventTx {
+    /// Returns false if the UI has gone away.
+    pub fn send(&self, ev: AppEvent) -> bool {
+        let ok = self.tx.send(ev).is_ok();
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+        ok
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+pub fn channel(wake: Option<Wake>) -> (EventTx, UnboundedReceiver<AppEvent>) {
+    let (tx, rx) = unbounded_channel();
+    (EventTx { tx, wake }, rx)
+}
+
+pub struct Client {
+    pub store: Store,
+    http: Http,
+    tx: EventTx,
+    rt: Handle,
+    /// The channel currently being viewed.
+    pub open: Option<String>,
+    pub loading: HashSet<String>,
+    /// Last error / info message for the user.
+    pub status: String,
+    /// Connection state text, e.g. "Connected".
+    pub conn: String,
+    /// Text of a message that failed to send, for the UI to put back.
+    pub restore_input: Option<String>,
+    /// Outgoing gateway payloads (status, member list subscriptions).
+    cmds: UnboundedSender<Value>,
+    pub bot: bool,
+    /// Our own status: "online", "idle", "dnd" or "invisible".
+    pub my_status: String,
+    /// Saved GIFs, once loaded.
+    pub gifs: Option<Vec<FavoriteGif>>,
+    pub gifs_loading: bool,
+    pub gif_error: Option<String>,
+    /// When we last told Discord we're typing (rate-limited to ~once/8s).
+    last_typing: Option<Instant>,
+    /// Notifications raised this frame, drained by the UI.
+    pub notifications: Vec<Notification>,
+    /// True while the app window has focus (suppresses notifications and unread).
+    pub focused: bool,
+}
+
+impl Client {
+    /// Starts the gateway connection on `rt` and returns the client.
+    pub fn start(token: String, bot: bool, tx: EventTx, rt: Handle) -> anyhow::Result<Self> {
+        let http = Http::new(&token, bot)?;
+        let (cmds, cmd_rx) = unbounded_channel();
+        rt.spawn(crate::gateway::run(token, bot, tx.clone(), cmd_rx));
+        Ok(Self {
+            store: Store::default(),
+            http,
+            tx,
+            rt,
+            open: None,
+            loading: HashSet::new(),
+            status: String::new(),
+            conn: "Connecting…".into(),
+            restore_input: None,
+            cmds,
+            bot,
+            my_status: "online".into(),
+            gifs: None,
+            gifs_loading: false,
+            gif_error: None,
+            last_typing: None,
+            notifications: Vec::new(),
+            focused: true,
+        })
+    }
+
+    /// Sets our online status for everyone else (online / idle / dnd / invisible).
+    pub fn set_status(&mut self, status: &str) {
+        self.my_status = status.to_string();
+        let _ = self.cmds.send(json!({ "op": 3, "d": {
+            "status": status, "since": 0, "activities": [], "afk": false,
+        }}));
+        self.set_own_presence();
+    }
+
+    fn set_own_presence(&mut self) {
+        if let Some(me) = self.store.my_id().map(str::to_string) {
+            let shown = if self.my_status == "invisible" { "offline" } else { self.my_status.as_str() };
+            let activity = self.store.presences.get(&me).and_then(|p| p.activity.clone());
+            self.store.presences.insert(me, Presence { status: shown.to_string(), activity, ..Presence::default() });
+        }
+    }
+
+    /// Asks Discord for the member list (with online status) of the server
+    /// channel being viewed. This is what the official client does; bots
+    /// don't support it.
+    fn subscribe_members(&mut self) {
+        let guild = self.open.as_deref().and_then(|cid| {
+            self.store.guilds.iter().find(|g| g.id != DM_ID && g.channels.iter().any(|c| c.id == cid))
+        });
+        let Some(gid) = guild.map(|g| g.id.clone()).filter(|_| !self.bot) else {
+            self.store.reset_member_list(None);
+            return;
+        };
+        let cid = self.open.clone().unwrap_or_default();
+        self.store.reset_member_list(Some(&gid));
+        let mut channels = serde_json::Map::new();
+        channels.insert(cid, json!([[0, MEMBER_PAGE_SIZE - 1]]));
+        let _ = self.cmds.send(json!({ "op": 14, "d": {
+            "guild_id": gid, "typing": true, "activities": true, "threads": false, "channels": channels,
+        }}));
+    }
+
+    /// Loads the saved GIFs (once; call again to refresh).
+    pub fn fetch_gifs(&mut self) {
+        if self.gifs_loading {
+            return;
+        }
+        if self.bot {
+            self.gif_error = Some("Bots don't have saved GIFs.".into());
+            self.gifs = Some(Vec::new());
+            return;
+        }
+        self.gifs_loading = true;
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.favorite_gifs().await.map_err(|e| e.to_string());
+            tx.send(AppEvent::Gifs(result));
+        });
+    }
+
+    /// Sends a message with files attached. Files are read in the background.
+    pub fn send_with_files(&mut self, content: &str, files: Vec<PathBuf>, reply_to: Option<String>) -> bool {
+        let Some(cid) = self.open.clone() else {
+            self.status = "Open a channel first.".into();
+            return false;
+        };
+        let content = content.trim().to_string();
+        self.status = format!("Uploading {} file{}…", files.len(), if files.len() == 1 { "" } else { "s" });
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let mut loaded = Vec::new();
+            let mut error = None;
+            for path in &files {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                // Files are capped at MAX_UPLOAD, so a plain read is quick.
+                match std::fs::read(path) {
+                    Ok(bytes) => loaded.push((name, bytes)),
+                    Err(e) => error = Some(format!("couldn't read {name}: {e}")),
+                }
+            }
+            let result = match error {
+                Some(e) => Err(e),
+                None => http.send_files(&cid, &content, &loaded, reply_to.as_deref()).await.map_err(|e| e.to_string()),
+            };
+            tx.send(AppEvent::Sent { content, result });
+        });
+        true
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.conn.starts_with("Connected")
+    }
+
+    /// Applies one event. Returns true if anything visible changed.
+    pub fn on_event(&mut self, ev: AppEvent) -> bool {
+        match ev {
+            AppEvent::Dispatch { t, d } => self.on_dispatch(&t, d),
+            AppEvent::Conn(s) => {
+                self.conn = s;
+                true
+            }
+            AppEvent::Fatal(s) => {
+                self.conn = "Offline".into();
+                self.status = s;
+                true
+            }
+            AppEvent::History { channel_id, older, result } => {
+                self.loading.remove(&channel_id);
+                match result {
+                    Ok(msgs) => self.store.add_history(&channel_id, msgs, older),
+                    Err(e) => self.status = format!("Couldn't load messages: {e}"),
+                }
+                true
+            }
+            AppEvent::Sent { content, result } => {
+                match result {
+                    Ok(m) => {
+                        self.status.clear();
+                        self.store.insert_message(m);
+                    }
+                    Err(e) => {
+                        self.status = format!("Send failed: {e}");
+                        self.restore_input = Some(content);
+                    }
+                }
+                true
+            }
+            AppEvent::Gifs(result) => {
+                self.gifs_loading = false;
+                match result {
+                    Ok(g) => {
+                        self.gif_error = None;
+                        self.gifs = Some(g);
+                    }
+                    Err(e) => {
+                        self.gif_error = Some(format!("Couldn't load saved GIFs: {e}"));
+                        self.gifs.get_or_insert_with(Vec::new);
+                    }
+                }
+                true
+            }
+            AppEvent::ActionFailed(msg) => {
+                self.status = msg;
+                true
+            }
+        }
+    }
+
+    /// "#channel · Server" for a server channel, so notifications say where a
+    /// message came from. None for a channel we can't place.
+    fn channel_context(&self, cid: &str) -> Option<String> {
+        let name = self.store.channel_names.get(cid)?;
+        let guild = self.store.guilds.iter().find(|g| g.id != DM_ID && g.channels.iter().any(|c| c.id == cid));
+        Some(match guild {
+            Some(g) => format!("#{name} · {}", g.name),
+            None => format!("#{name}"),
+        })
+    }
+
+    /// A human-readable preview of a message for notifications and replies.
+    fn preview(&self, m: &Message) -> String {
+        let text = crate::format::render_content(m, &self.store);
+        let text = text.trim();
+        if !text.is_empty() {
+            text.chars().take(140).collect()
+        } else if !m.attachments.is_empty() {
+            format!("Sent {} attachment(s)", m.attachments.len())
+        } else if !m.sticker_items.is_empty() {
+            "Sent a sticker".into()
+        } else {
+            "Sent a message".into()
+        }
+    }
+
+    fn on_dispatch(&mut self, t: &str, d: Value) -> bool {
+        match t {
+            "READY" => {
+                self.store.on_ready(&d);
+                let name = self.store.me.as_ref().map(|u| u.display().to_string()).unwrap_or_default();
+                self.status = format!("Logged in as {name}");
+                if let Some(c) = self.open.clone() {
+                    self.fetch_history(&c, false);
+                }
+                self.set_own_presence();
+                self.subscribe_members();
+                true
+            }
+            "PRESENCE_UPDATE" => self.store.on_presence(&d),
+            "USER_SETTINGS_UPDATE" => self.store.on_server_layout_settings(&d),
+            "RELATIONSHIP_ADD" => self.store.on_relationship(&d, false),
+            "RELATIONSHIP_REMOVE" => self.store.on_relationship(&d, true),
+            "VOICE_STATE_UPDATE" => self.store.on_voice_state(&d),
+            "TYPING_START" => self.store.on_typing(&d),
+            "GUILD_MEMBER_LIST_UPDATE" => self.store.on_member_list_update(&d),
+            "MESSAGE_REACTION_ADD" => self.store.on_reaction(&d, true),
+            "MESSAGE_REACTION_REMOVE" => self.store.on_reaction(&d, false),
+            "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => self.store.clear_reactions(&d),
+            "GUILD_CREATE" => self.store.on_guild_create(&d),
+            "GUILD_UPDATE" => self.store.on_guild_update(&d),
+            "GUILD_EMOJIS_UPDATE" | "GUILD_STICKERS_UPDATE" => self.store.on_guild_expressions(&d),
+            "USER_UPDATE" => self.store.on_current_user_update(&d),
+            "GUILD_DELETE" => self.store.on_guild_delete(&d),
+            "CHANNEL_CREATE" | "CHANNEL_UPDATE" => self.store.upsert_channel(&d),
+            "CHANNEL_DELETE" => self.store.remove_channel(&d),
+            "MESSAGE_CREATE" => {
+                let Ok(m) = Message::deserialize(&d) else { return false };
+                let cid = m.channel_id.clone();
+                let me = self.store.my_id().map(str::to_string);
+                let from_me = me.as_deref() == Some(m.author.id.as_str());
+                // Direct @mention or @everyone/@here both count as a ping.
+                let mentions_me = me.as_deref().is_some_and(|id| m.mentions.iter().any(|u| u.id == id));
+                let everyone = d["mention_everyone"].as_bool().unwrap_or(false);
+                let pinged = mentions_me || everyone;
+                let is_dm = self.store.is_dm(&cid);
+                let author = m.author.display().to_string();
+                let avatar_url = avatar_cdn(&m.author);
+                let preview = self.preview(&m);
+                let context = if is_dm { None } else { self.channel_context(&cid) };
+                let looking_here = self.focused && self.open.as_deref() == Some(cid.as_str());
+                let is_new = self.store.insert_message(m);
+                if is_new && !from_me && !looking_here {
+                    if self.open.as_deref() != Some(cid.as_str()) {
+                        self.store.unread.insert(cid.clone());
+                        if pinged || is_dm {
+                            self.store.mentioned.insert(cid.clone());
+                        }
+                    }
+                    // Notify on DMs and mentions (including server mentions),
+                    // like Discord's default.
+                    if pinged || is_dm {
+                        self.notifications.push(Notification { author, body: preview, channel_id: cid, is_dm, avatar_url, context });
+                    }
+                }
+                true
+            }
+            "MESSAGE_UPDATE" => self.store.update_message(&d),
+            "MESSAGE_DELETE" => match (d["channel_id"].as_str(), d["id"].as_str()) {
+                (Some(c), Some(id)) => self.store.delete_messages(c, &[id]),
+                _ => false,
+            },
+            "MESSAGE_DELETE_BULK" => {
+                let ids: Vec<&str> = d["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+                match d["channel_id"].as_str() {
+                    Some(c) => self.store.delete_messages(c, &ids),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Loads the latest page (`older = false`) or the page before the oldest
+    /// loaded message (`older = true`).
+    pub fn fetch_history(&mut self, channel_id: &str, older: bool) {
+        if self.loading.contains(channel_id) {
+            return;
+        }
+        let before = if older {
+            if self.store.exhausted.contains(channel_id) {
+                return;
+            }
+            match self.store.messages.get(channel_id).and_then(|q| q.front()) {
+                Some(m) => Some(m.id.clone()),
+                None => return,
+            }
+        } else {
+            None
+        };
+        self.loading.insert(channel_id.to_string());
+        let (http, tx, cid) = (self.http.clone(), self.tx.clone(), channel_id.to_string());
+        self.rt.spawn(async move {
+            let result = http.messages(&cid, before.as_deref()).await.map_err(|e| e.to_string());
+            tx.send(AppEvent::History { channel_id: cid, older, result });
+        });
+    }
+
+    pub fn fetch_older(&mut self) {
+        if let Some(c) = self.open.clone() {
+            self.fetch_history(&c, true);
+        }
+    }
+
+    pub fn open_channel(&mut self, id: &str) {
+        self.store.unread.remove(id);
+        self.store.mentioned.remove(id);
+        self.status.clear();
+        if !self.store.messages.contains_key(id) {
+            self.fetch_history(id, false);
+        }
+        let was = self.open.replace(id.to_string());
+        if was.as_deref() != Some(id) {
+            self.subscribe_members();
+        }
+    }
+
+    /// Sends `content` to the open channel. Returns false (and sets `status`)
+    /// if it couldn't be sent.
+    pub fn send(&mut self, content: &str) -> bool {
+        self.send_reply(content, None)
+    }
+
+    /// Sends `content`, optionally as a reply to the message id `reply_to`.
+    pub fn send_reply(&mut self, content: &str, reply_to: Option<String>) -> bool {
+        let content = content.trim().to_string();
+        if content.is_empty() {
+            return false;
+        }
+        let Some(cid) = self.open.clone() else {
+            self.status = "Open a channel first.".into();
+            return false;
+        };
+        if content.chars().count() > 2000 {
+            self.status = "Message is longer than Discord's 2000 character limit.".into();
+            return false;
+        }
+        self.status = "Sending…".into();
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.send_message(&cid, &content, reply_to.as_deref()).await.map_err(|e| e.to_string());
+            tx.send(AppEvent::Sent { content, result });
+        });
+        true
+    }
+
+    /// Sends a sticker to the open channel.
+    pub fn send_sticker(&mut self, sticker_id: String) -> bool {
+        let Some(cid) = self.open.clone() else {
+            self.status = "Open a channel first.".into();
+            return false;
+        };
+        self.status = "Sending sticker…".into();
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.send_sticker(&cid, &sticker_id).await.map_err(|e| e.to_string());
+            tx.send(AppEvent::Sent { content: String::new(), result });
+        });
+        true
+    }
+
+    /// Edits one of our own messages in the open channel.
+    pub fn edit(&mut self, message_id: String, content: String) {
+        let Some(cid) = self.open.clone() else { return };
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            if let Err(e) = http.edit_message(&cid, &message_id, &content).await {
+                tx.send(AppEvent::ActionFailed(format!("Edit failed: {e}")));
+            }
+        });
+    }
+
+    pub fn delete(&mut self, channel_id: String, message_id: String) {
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            if let Err(e) = http.delete_message(&channel_id, &message_id).await {
+                tx.send(AppEvent::ActionFailed(format!("Delete failed: {e}")));
+            }
+        });
+    }
+
+    /// Toggles our reaction. `emoji` is a unicode emoji, or `name:id` for custom.
+    pub fn react(&mut self, channel_id: String, message_id: String, emoji: String, add: bool) {
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            if let Err(e) = http.react(&channel_id, &message_id, &emoji, add).await {
+                tx.send(AppEvent::ActionFailed(format!("Reaction failed: {e}")));
+            }
+        });
+    }
+
+    /// Tells Discord we're typing, at most once every 8 seconds.
+    pub fn typing(&mut self) {
+        if self.last_typing.is_some_and(|t| t.elapsed() < Duration::from_secs(8)) {
+            return;
+        }
+        let Some(cid) = self.open.clone() else { return };
+        self.last_typing = Some(Instant::now());
+        let http = self.http.clone();
+        self.rt.spawn(async move {
+            let _ = http.typing(&cid).await;
+        });
+    }
+}

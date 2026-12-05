@@ -1,0 +1,38 @@
+# Build from this checkout with bash build-linux.sh package.
+pkgname=mimicord
+pkgver=0.1.4
+pkgrel=1
+pkgdesc='Lightweight native chat client'
+arch=('x86_64')
+license=('custom')
+depends=('glibc' 'gcc-libs' 'openssl' 'ca-certificates' 'gtk3' 'webkit2gtk-4.1'
+         'libappindicator' 'glib2' 'libglvnd' 'wayland' 'libx11' 'libxcb'
+         'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal' 'xdg-utils')
+makedepends=('cargo')
+optdepends=('xdg-desktop-portal-kde: Plasma file picker'
+            'libnotify: desktop notifications'
+            'libsecret: save sign-in credentials in a Secret Service keyring'
+            'ttf-dejavu: Linux UI fonts'
+            'gst-plugins-good: web video codecs'
+            'gst-libav: additional video codecs')
+options=('!lto' '!debug')
+
+_projectdir="$startdir/../.."
+
+pkgver() {
+    awk -F '"' '/^version = "/ { print $2; exit }' "$_projectdir/Cargo.toml" | tr '-' '_'
+}
+
+build() {
+    cd "$_projectdir"
+    bash ./build-linux.sh build
+}
+
+package() {
+    local target_dir="${CARGO_TARGET_DIR:-target}"
+    cd "$_projectdir"
+    install -Dm755 "$target_dir/release/mimicord-gui" "$pkgdir/usr/bin/mimicord-gui"
+    install -Dm755 "$target_dir/release/mimicord" "$pkgdir/usr/bin/mimicord"
+    install -Dm644 packaging/arch/com.mimicord.desktop.desktop "$pkgdir/usr/share/applications/com.mimicord.desktop.desktop"
+    install -Dm644 packaging/arch/icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/com.mimicord.desktop.png"
+}

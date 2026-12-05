@@ -1,0 +1,17 @@
+# Rust build output
+/target
+/dist/linux
+/dist/windows
+/packaging/arch/src
+/packaging/arch/pkg
+/packaging/arch/*.pkg.tar*
+
+# Built binaries (distributed via GitHub Releases, not the repo)
+*.exe
+
+# Local secrets / state (never committed)
+*.token
+update.token
+token.bin
+.env
+.env.*

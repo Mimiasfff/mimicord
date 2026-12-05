@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mimicord
+Comment=Lightweight chat client
+Exec=mimicord-gui
+Icon=com.mimicord.desktop
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=com.mimicord.desktop

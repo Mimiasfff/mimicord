@@ -1,0 +1,10 @@
+//! Mimicord core: everything that talks to Discord, shared by the terminal
+//! client (`Mimicord`) and the desktop client (`mimicord-gui`).
+
+pub mod client;
+pub mod format;
+pub mod gateway;
+pub mod http;
+pub mod model;
+pub mod store;
+pub mod update;

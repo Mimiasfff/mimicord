@@ -1,0 +1,335 @@
+//! Minimal Discord data types. Only the fields the client actually uses are
+//! deserialized, which keeps parsing fast and memory use low.
+
+use serde::Deserialize;
+
+/// Parse a snowflake ID for ordering (snowflakes grow over time).
+pub fn sf(id: &str) -> u64 {
+    id.parse().unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct User {
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
+    /// Avatar image hash (None = default avatar).
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub pronouns: Option<String>,
+}
+
+impl User {
+    pub fn display(&self) -> &str {
+        self.global_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.username)
+    }
+}
+
+pub mod kind {
+    pub const GUILD_TEXT: u8 = 0;
+    pub const DM: u8 = 1;
+    pub const GUILD_VOICE: u8 = 2;
+    pub const GROUP_DM: u8 = 3;
+    pub const CATEGORY: u8 = 4;
+    pub const ANNOUNCEMENT: u8 = 5;
+    pub const STAGE_VOICE: u8 = 13;
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    #[serde(default)]
+    pub flags: u64,
+    /// Effective permissions for the current user, when supplied by Discord.
+    #[serde(default)]
+    pub permissions: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub position: Option<i64>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub recipients: Vec<User>,
+    #[serde(default)]
+    pub recipient_ids: Vec<String>,
+    #[serde(default)]
+    pub last_message_id: Option<String>,
+    /// Group DM icon hash.
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+impl Channel {
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, kind::GUILD_TEXT | kind::ANNOUNCEMENT)
+    }
+    pub fn is_obfuscated(&self) -> bool {
+        self.flags & (1 << 17) != 0
+    }
+
+    pub fn is_stage(&self) -> bool {
+        self.kind == kind::STAGE_VOICE
+    }
+
+    pub fn is_voice(&self) -> bool {
+        matches!(self.kind, kind::GUILD_VOICE | kind::STAGE_VOICE)
+    }
+
+    pub fn is_dm(&self) -> bool {
+        matches!(self.kind, kind::DM | kind::GROUP_DM)
+    }
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or("unknown")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Attachment {
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        let by_type = self.content_type.as_deref().is_some_and(|t| t.starts_with("image/"));
+        let lower = self.filename.to_ascii_lowercase();
+        let by_ext = [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| lower.ends_with(e));
+        (by_type || by_ext) && self.width.is_some()
+    }
+
+    pub fn is_gif(&self) -> bool {
+        self.content_type.as_deref() == Some("image/gif") || self.filename.to_ascii_lowercase().ends_with(".gif")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct EmbedMedia {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct EmbedName {
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Embed {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default)]
+    pub provider: Option<EmbedName>,
+    #[serde(default)]
+    pub author: Option<EmbedName>,
+    #[serde(default)]
+    pub image: Option<EmbedMedia>,
+    #[serde(default)]
+    pub thumbnail: Option<EmbedMedia>,
+    #[serde(default)]
+    pub video: Option<EmbedMedia>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StickerItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// 1 = PNG, 2 = APNG, 3 = Lottie, 4 = GIF
+    #[serde(default)]
+    pub format_type: u8,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Emoji {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub animated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Reaction {
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub me: bool,
+    #[serde(default)]
+    pub emoji: Emoji,
+}
+
+/// The message a reply points to (only the parts we show).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplyTo {
+    pub author: User,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub channel_id: String,
+    pub author: User,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub embeds: Vec<Embed>,
+    #[serde(default)]
+    pub sticker_items: Vec<StickerItem>,
+    #[serde(default)]
+    pub mentions: Vec<User>,
+    #[serde(default)]
+    pub mention_everyone: bool,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default)]
+    pub referenced_message: Option<Box<ReplyTo>>,
+}
+
+/// Online status and what someone is doing, from presence updates.
+#[derive(Debug, Clone, Default)]
+pub struct Presence {
+    /// "online", "idle", "dnd" or "offline"
+    pub status: String,
+    /// e.g. "Playing Minecraft", "Listening to Spotify", or a custom status.
+    pub activity: Option<String>,
+    pub activities: Vec<String>,
+    pub spotify: Option<SpotifyTrack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpotifyTrack {
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+impl Presence {
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let status = v["status"].as_str().unwrap_or("offline").to_string();
+        let mut custom = None;
+        let mut activities = Vec::new();
+        let mut spotify = None;
+        for a in v["activities"].as_array().into_iter().flatten() {
+            let name = a["name"].as_str().unwrap_or_default();
+            let kind = a["type"].as_u64().unwrap_or(0);
+            if kind == 2 && name == "Spotify" && spotify.is_none()
+                && let Some(title) = a["details"].as_str().filter(|title| !title.trim().is_empty())
+            {
+                spotify = Some(SpotifyTrack {
+                    title: title.to_owned(),
+                    artist: a["state"].as_str().map(str::to_owned),
+                    album: a["assets"]["large_text"].as_str().map(str::to_owned),
+                });
+            }
+            match kind {
+                4 => {
+                    let emoji = a["emoji"]["name"].as_str().filter(|e| e.chars().count() <= 2);
+                    let text = a["state"].as_str().unwrap_or_default();
+                    let s = match emoji {
+                        Some(e) if !text.is_empty() => format!("{e} {text}"),
+                        Some(e) => e.to_string(),
+                        None => text.to_string(),
+                    };
+                    if !s.is_empty() {
+                        custom = Some(s);
+                    }
+                }
+                kind if !name.is_empty() => {
+                    activities.push(match kind {
+                        1 => format!("Streaming {name}"),
+                        2 => match a["details"].as_str() {
+                            Some(song) if name == "Spotify" => format!("Listening to {song}"),
+                            _ => format!("Listening to {name}"),
+                        },
+                        3 => format!("Watching {name}"),
+                        5 => format!("Competing in {name}"),
+                        _ => format!("Playing {name}"),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let activity = custom.clone().or_else(|| activities.first().cloned());
+        if let Some(custom) = custom { activities.insert(0, custom); }
+        Self { status, activity, activities, spotify }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn presence_prefers_custom_status_then_activity() {
+        let p = Presence::from_json(&json!({
+            "status": "dnd",
+            "activities": [
+                { "type": 2, "name": "Spotify", "details": "Song Title", "state": "Artist", "assets": {"large_text": "Album"} },
+                { "type": 4, "name": "Custom Status", "state": "busy coding", "emoji": { "name": "💻" } }
+            ]
+        }));
+        assert_eq!(p.status, "dnd");
+        let spotify = p.spotify.as_ref().unwrap();
+        assert_eq!(spotify.title, "Song Title");
+        assert_eq!(spotify.artist.as_deref(), Some("Artist"));
+        assert_eq!(spotify.album.as_deref(), Some("Album"));
+        assert!(p.activities.iter().any(|activity| activity == "Listening to Song Title"));
+        assert_eq!(p.activity.as_deref(), Some("💻 busy coding"));
+
+        let p = Presence::from_json(&json!({ "status": "online", "activities": [{ "type": 0, "name": "Minecraft" }] }));
+        assert_eq!(p.activity.as_deref(), Some("Playing Minecraft"));
+
+        let p = Presence::from_json(&json!({ "status": "idle", "activities": [{ "type": 2, "name": "Spotify", "details": "Song" }] }));
+        assert_eq!(p.activity.as_deref(), Some("Listening to Song"));
+    }
+}

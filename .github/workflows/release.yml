@@ -1,0 +1,44 @@
+name: Release
+
+# Builds Windows binaries and publishes them to a GitHub Release whenever you
+# push a version tag like v0.1.1. The installer/updater pulls these assets.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --locked --release --bins
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/mimicord-gui.exe   dist/
+          Copy-Item target/release/mimicord.exe       dist/
+          Copy-Item target/release/mimicord-setup.exe dist/
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mimicord-gui.exe
+            dist/mimicord.exe
+            dist/mimicord-setup.exe
+          generate_release_notes: true
