@@ -35,6 +35,10 @@ pub struct Release {
     pub tag: String,
     pub version: String,
     pub assets: Vec<Asset>,
+    /// Release notes (Markdown), possibly empty.
+    pub notes: String,
+    /// The release's page on GitHub.
+    pub url: String,
 }
 
 impl Release {
@@ -57,6 +61,10 @@ struct ApiRelease {
     draft: bool,
     #[serde(default)]
     assets: Vec<ApiAsset>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: String,
 }
 
 fn client() -> Result<reqwest::Client> {
@@ -100,6 +108,8 @@ pub async fn latest(token: Option<&str>) -> Result<Release> {
             .into_iter()
             .map(|a| Asset { name: a.name, id: a.id, browser_download_url: a.browser_download_url })
             .collect(),
+        notes: r.body.unwrap_or_default(),
+        url: r.html_url,
     })
 }
 
