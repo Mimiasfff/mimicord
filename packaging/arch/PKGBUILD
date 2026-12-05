@@ -1,19 +1,21 @@
 # Build from this checkout with bash build-linux.sh package.
 pkgname=mimicord
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc='Lightweight native chat client'
 arch=('x86_64')
 license=('custom')
 depends=('glibc' 'gcc-libs' 'openssl' 'ca-certificates' 'gtk3' 'webkit2gtk-4.1'
          'libappindicator' 'glib2' 'libglvnd' 'wayland' 'libx11' 'libxcb'
-         'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal' 'xdg-utils')
+         'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal' 'xdg-utils'
+         'chromium')
 makedepends=('cargo')
-optdepends=('xdg-desktop-portal-kde: Plasma file picker'
+optdepends=('xdg-desktop-portal-kde: Plasma file picker and Wayland screen sharing'
             'libnotify: desktop notifications'
             'libsecret: save sign-in credentials in a Secret Service keyring'
             'ttf-dejavu: Linux UI fonts'
             'gst-plugins-good: web video codecs'
+            'pipewire-pulse: microphone and playback on PipeWire desktops'
             'gst-libav: additional video codecs')
 options=('!lto' '!debug')
 

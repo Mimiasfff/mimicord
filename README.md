@@ -19,6 +19,39 @@ and enter its token in Mimicord. Treat it like a password. Remembered credential
 are stored with Windows DPAPI or the Linux desktop keyring.
 
 
+## Call Lab
+
+Open **Call Lab** from the login screen or a chat header. On Windows, **Minimize** keeps the embedded call running while you switch chats.
+**Show call** restores the controls and screen preview. On Linux, the call opens
+in a separate Chromium app window.
+You can also run Mimicord with `--call-lab` to open it directly. Both people
+need the Call Lab build. Internet calls use direct WebRTC when the networks allow it.
+
+1. Create an invite and send the code privately to the other tester.
+2. The other tester pastes it into **Code from your peer**, clicks
+   **Connect**, then sends the generated answer back.
+3. Paste the answer and click **Connect**. Enable your microphone
+   or choose a screen or window to share after connecting. A screen preview
+   made before connecting stays local until you click **Share preview**.
+4. To share sound, turn on **Share screen audio** before opening the picker.
+   Choose a source that offers **Share audio** and enable it in the picker.
+   Both testers need the same Call Lab build. Audio depends on the selected
+   source and the system screen picker.
+5. Click **End call** to stop the local microphone and screen capture.
+
+The prototype uses WebRTC with manually exchanged invite and answer codes. Discord
+voice channels and DM calls still open in Discord.
+
+Under **Network settings**, use **Internet (direct)** for normal calls. It asks
+Google's public STUN service to discover a direct route. If the networks block
+direct calls, select **TURN relay** and enter the address and credentials from
+your relay provider. Use a TCP/TLS URL such as
+`turns:relay.example.com:443?transport=tcp` if your provider offers one.
+Set the mode before making a fresh invite. The invite contains connection
+candidates and session keys. TURN credentials stay in the call window and
+are kept out of the invite. Send invite and answer codes privately.
+
+
 ## Build on Windows
 
 Install a current stable Rust toolchain and Visual Studio Build Tools with the Desktop development with C++ workload. Open PowerShell in the project folder and run:
@@ -36,16 +69,16 @@ cargo build --locked --release --bins
 
 With that setting, the executables are under `$env:CARGO_TARGET_DIR\release`. The installer and updater fetch the app binaries from GitHub Releases and require a release with the expected assets. A private repository also requires GitHub read access.
 
-### Offline Windows tester installer
+### Offline Windows installer
 
 Build the GUI with `cargo build --locked --release --bin mimicord-gui`, then
-compile `packaging/windows/tester.iss` with Inno Setup. The installer bundles
+compile `packaging/windows/setup.iss` with Inno Setup. The installer bundles
 `target/release/mimicord-gui.exe` and writes the setup EXE to `dist/windows/setup`.
-Set `MIMICORD_TESTER_EXE` if your build uses a different path.
+Set `MIMICORD_RELEASE_EXE` if your GUI executable is in another folder.
 
 ## Build on Arch Based Systems
 
-The first Linux package targets x86-64 with KDE Plasma on Wayland. The same desktop binary
+The Linux package targets x86-64 Arch and CachyOS with KDE Plasma on Wayland. The same desktop binary
 supports X11. From the project directory, build an installable package with:
 
 ```sh
@@ -62,7 +95,7 @@ or run `mimicord-gui` from a terminal.
 For a build that runs directly from the source directory, install the system libraries and run:
 
 ```sh
-sudo pacman -S --needed webkit2gtk-4.1 libappindicator libxkbcommon-x11 xdg-desktop-portal xdg-utils
+sudo pacman -S --needed webkit2gtk-4.1 libappindicator libxkbcommon-x11 xdg-desktop-portal xdg-utils chromium
 bash ./build-linux.sh build
 ./target/release/mimicord-gui
 ```
@@ -71,7 +104,11 @@ This also builds the terminal client at `target/release/mimicord`. To run the so
 use `bash ./build-linux.sh test`. To update an installed package, rebuild and install
 the new package with `pacman -U`.
 
-- Plasma's file picker uses `xdg-desktop-portal-kde`.
+- Plasma's file picker and Wayland screen picker use `xdg-desktop-portal-kde`.
+- Open **Call Lab** from chat or sign-in for voice and screen sharing in a separate Chromium app window.
+  Mimicord's main window remains native.
+  Windows and Linux peers use the same invite codes. Screen audio depends on the capture source
+  and desktop support. With PipeWire, use `pipewire-pulse` for microphone and playback.
 - Desktop notifications use `libnotify`. Minimize-to-tray requires a desktop panel with a system tray.
 - Video opens in a native WebKitGTK player window. `gst-plugins-good` and `gst-libav` add media codecs.
 - Settings are saved in `${XDG_CONFIG_HOME:-$HOME/.config}/mimicord/settings.json`.

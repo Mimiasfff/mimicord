@@ -56,66 +56,7 @@ document.querySelector('video').addEventListener('error', () => {{ document.quer
 
 #[cfg(windows)]
 pub fn run(source: &str) -> Result<()> {
-    use winit::{
-        application::ApplicationHandler,
-        dpi::LogicalSize,
-        event::WindowEvent,
-        event_loop::{ActiveEventLoop, EventLoop},
-        window::{Window, WindowId},
-    };
-
-    struct Player {
-        html: String,
-        error: Option<anyhow::Error>,
-        view: Option<wry::WebView>,
-        window: Option<Window>,
-    }
-
-    impl ApplicationHandler for Player {
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.window.is_some() {
-                return;
-            }
-            let result = (|| -> Result<_> {
-                let window = event_loop.create_window(
-                    Window::default_attributes()
-                        .with_title("Mimicord Video")
-                        .with_inner_size(LogicalSize::new(830, 490)),
-                )?;
-                let view = wry::WebViewBuilder::new()
-                    .with_incognito(true)
-                    .with_html(&self.html)
-                    .with_navigation_handler(|url| url == "about:blank")
-                    .build(&window)?;
-                Ok((view, window))
-            })();
-            match result {
-                Ok((view, window)) => {
-                    self.view = Some(view);
-                    self.window = Some(window);
-                }
-                Err(error) => {
-                    self.error = Some(error);
-                    event_loop.exit();
-                }
-            }
-        }
-
-        fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-            if matches!(event, WindowEvent::CloseRequested) {
-                event_loop.exit();
-            }
-        }
-    }
-
-    let mut player = Player {
-        html: html(source)?,
-        error: None,
-        view: None,
-        window: None,
-    };
-    EventLoop::new()?.run_app(&mut player)?;
-    player.error.map_or(Ok(()), Err)
+    crate::web_window::video(html(source)?)
 }
 
 #[cfg(target_os = "linux")]

@@ -1,6 +1,6 @@
 [package]
 name = "mimicord"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "yes discord but no suck"
 default-run = "mimicord"
@@ -49,6 +49,8 @@ wry = { version = "0.58.2", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["wayland", "x11"] }
 gtk = "0.19"
+tempfile = "3"
+url = "2"
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 
 [profile.release]

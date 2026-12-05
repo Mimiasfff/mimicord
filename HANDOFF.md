@@ -201,7 +201,7 @@ own that code.
   (`mimicord-setup.exe`) and the in-app update check pull from there. Private
   repo ⇒ the updater needs a token (`%LOCALAPPDATA%\Mimicord\update.token` or
   `GITHUB_TOKEN`); public repo needs none.
-- The Windows tester installer bundles the app locally. Arch and CachyOS use the makepkg packaging script.
+- The Windows offline installer bundles the app locally. Arch and CachyOS use the makepkg packaging script. The README describes the peer-to-peer Call Lab on both platforms.
 
 ---
 

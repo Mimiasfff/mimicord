@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mimicord Call Lab</title>
+<link rel="stylesheet" href="call.css">
+<script src="network.js" defer></script>
+<script src="peer_codes.js" defer></script>
+<script src="call.js" defer></script>
+</head>
+<body>
+<main>
+    <header>
+        <output id="status" role="status">Checking call support…</output>
+    </header>
+    <section aria-label="Call controls" class="controls">
+        <button id="microphone">Enable microphone</button>
+        <button id="deafen" aria-pressed="false">Deafen</button>
+        <button id="screen">Preview screen</button>
+        <button id="transmit" hidden>Share preview</button>
+        <label class="share-audio-option" title="Choose a source that offers audio in the share picker">
+            <input id="include-share-audio" type="checkbox"> Share screen audio
+        </label>
+        <button id="play-audio" hidden>Play peer audio</button>
+        <button id="leave" class="leave">End call</button>
+    </section>
+    <div id="previews" hidden>
+        <section id="remote-panel" hidden>
+            <h2>Peer’s screen</h2>
+            <video id="remote-video" autoplay playsinline aria-label="Shared screen from your peer"></video>
+        </section>
+        <section id="local-panel" hidden>
+            <h2>Your screen</h2>
+            <video id="preview" autoplay muted playsinline aria-label="Your screen preview"></video>
+        </section>
+    </div>
+    <audio id="remote-audio" autoplay></audio>
+    <audio id="remote-share-audio" autoplay></audio>
+    <section id="setup" class="setup" aria-label="Connect to a peer">
+        <details id="network-settings">
+            <summary>Network settings</summary>
+            <div class="network-options">
+                <label for="network-mode">Connection mode</label>
+                <select id="network-mode">
+                    <option value="internet">Internet (direct)</option>
+                    <option value="relay">TURN relay</option>
+                    <option value="lan">Local network only</option>
+                </select>
+                <p id="network-help"></p>
+                <div id="relay-fields" class="relay-fields" hidden>
+                    <label for="turn-url">TURN address
+                        <input id="turn-url" type="text" placeholder="turns:relay.example.com:443?transport=tcp" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label for="turn-user">TURN username
+                        <input id="turn-user" type="text" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label for="turn-secret">TURN password
+                        <input id="turn-secret" type="password" autocomplete="off">
+                    </label>
+                </div>
+            </div>
+        </details>
+        <div class="codes">
+            <div><label for="incoming">Code from your peer</label>
+                <textarea id="incoming" spellcheck="false" autocomplete="off" placeholder="Paste the invite or answer here"></textarea>
+                <button id="accept">Connect</button>
+            </div>
+            <div><label for="outgoing">Your code</label>
+                <textarea id="outgoing" spellcheck="false" readonly placeholder="Your invite or answer will appear here"></textarea>
+                <button id="invite" class="primary">Create invite</button>
+                <button id="copy" disabled>Copy code</button>
+            </div>
+        </div>
+    </section>
+    <details id="audio-settings" class="settings">
+        <summary>Audio settings</summary>
+        <div class="audio-check">
+        <div>
+            <label for="mic-level">Your microphone</label>
+            <meter id="mic-level" min="0" max="1" value="0"></meter>
+            <small id="mic-state">Off</small>
+            <label for="mic-input" class="input-label">Input device</label>
+            <select id="mic-input"><option value="">System default</option></select>
+        </div>
+        <div>
+            <label for="peer-level">Incoming audio</label>
+            <meter id="peer-level" min="0" max="1" value="0"></meter>
+            <small id="peer-state">Connect to a peer</small>
+        </div>
+        <div class="audio-buttons">
+            <button id="test-speakers">Test speakers</button>
+        </div>
+        </div>
+    </details>
+</main>
+</body>
+</html>

@@ -49,6 +49,7 @@ pub struct Chat {
     focus_input: bool,
     focus_edit: bool,
     settings_open: bool,
+    call_lab_requested: bool,
     /// Files waiting to be sent with the next message.
     pending: Vec<(PathBuf, u64)>,
     pick_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
@@ -138,6 +139,7 @@ impl Chat {
             focus_input: false,
             focus_edit: false,
             settings_open: false,
+            call_lab_requested: false,
             pending: Vec::new(),
             pick_rx: None,
             gif_open: false,
@@ -159,6 +161,16 @@ impl Chat {
             switcher_query: String::new(),
             switcher_sel: 0,
         }
+    }
+
+    pub fn call_lab_requested(&mut self) -> bool {
+        std::mem::take(&mut self.call_lab_requested)
+    }
+
+    #[cfg(windows)]
+    pub fn call_lab_obscured(&self) -> bool {
+        self.settings_open || self.switcher_open || self.friends_open || self.new_folder.is_some()
+            || self.gif_open || self.sticker_open || self.emoji_for.is_some() || self.status_menu
     }
 
     pub fn logout_requested(&mut self) -> bool {
@@ -1189,6 +1201,11 @@ impl Chat {
                     );
                     title.on_hover_text(&name);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Call Lab")
+                            .on_hover_text("Open voice and screen sharing").clicked()
+                        {
+                            self.call_lab_requested = true;
+                        }
                         if self.client.store.is_dm(&cid)
                             && !cid.is_empty() && cid.bytes().all(|byte| byte.is_ascii_digit())
                             && ui.small_button("Call in Discord").on_hover_text("Open this conversation in Discord to start or join a call").clicked()

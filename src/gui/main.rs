@@ -7,6 +7,10 @@
 // No console window behind the app in release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod call_dock;
+#[cfg(target_os = "linux")]
+mod call_window;
 mod chat;
 mod emoji;
 mod images;
@@ -27,6 +31,8 @@ mod tray;
 #[cfg(windows)]
 mod updatecheck;
 mod video;
+#[cfg(windows)]
+mod web_window;
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -53,7 +59,14 @@ const ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon_256.png")
 
 fn main() -> eframe::Result {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--video-player") {
+    let command = args.next();
+    #[cfg(target_os = "linux")]
+    if command.as_deref() == Some("--call-lab") {
+        call_window::run();
+        return Ok(());
+    }
+    let open_call = cfg!(windows) && command.as_deref() == Some("--call-lab");
+    if command.as_deref() == Some("--video-player") {
         if let Some(source) = args.next()
             && let Err(error) = video::run(&source)
         {
@@ -93,7 +106,7 @@ fn main() -> eframe::Result {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
             theme::install_logo(&cc.egui_ctx);
-            Ok(Box::new(GuiApp::new(cc.egui_ctx.clone(), handle)))
+            Ok(Box::new(GuiApp::new(cc.egui_ctx.clone(), handle, open_call)))
         }),
     )
 }
@@ -109,6 +122,7 @@ struct Login {
 
 enum LoginAction {
     Submit(String),
+    CallLab,
 }
 
 enum Screen {
@@ -131,6 +145,10 @@ struct GuiApp {
     remember_login: bool,
     session_token: Option<String>,
     want_logout: bool,
+    #[cfg(windows)]
+    call: call_dock::CallDock,
+    #[cfg(target_os = "linux")]
+    call: call_window::CallWindow,
     /// Update check: receiver until it resolves, then the newer tag (if any).
     #[cfg(windows)]
     update_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
@@ -141,14 +159,14 @@ struct GuiApp {
 }
 
 impl GuiApp {
-    fn new(ctx: egui::Context, rt: Handle) -> Self {
+    fn new(ctx: egui::Context, rt: Handle, open_call: bool) -> Self {
         let mut settings = Settings::load();
         settings.save_token &= token::available();
         settings.apply(&ctx);
         let images = Images::new(ctx.clone(), rt.clone(), settings.load_images);
         let tray = Tray::new(theme::ICON_RGBA, 256, 256);
         #[cfg(windows)]
-        let update_rx = Some(updatecheck::spawn(&rt, &ctx));
+        let update_rx = (!open_call).then(|| updatecheck::spawn(&rt, &ctx));
         let mut app = Self {
             ctx,
             rt,
@@ -163,12 +181,21 @@ impl GuiApp {
             session_token: None,
             want_logout: false,
             #[cfg(windows)]
+            call: call_dock::CallDock::default(),
+            #[cfg(target_os = "linux")]
+            call: call_window::CallWindow::default(),
+            #[cfg(windows)]
             update_rx,
             #[cfg(windows)]
             update_tag: None,
             #[cfg(windows)]
             update_dismissed: false,
         };
+        if open_call {
+            #[cfg(windows)]
+            app.call.open();
+            return app;
+        }
         // Auto-login: env var wins, otherwise a saved token if enabled.
         if let Ok(t) = std::env::var("DISCORD_TOKEN")
             && !t.trim().is_empty()
@@ -246,6 +273,7 @@ impl GuiApp {
     }
 
     fn logout(&mut self) {
+        self.call.close();
         token::clear();
         self.session_token = None;
         self.remember_login = false;
@@ -389,25 +417,50 @@ impl eframe::App for GuiApp {
             self.update_banner(ui, &tag);
         }
 
+        #[cfg(windows)]
+        let at_login = matches!(self.screen, Screen::Login(_));
+        #[cfg(windows)]
+        let call_area = self.call.panel(ui, at_login);
+        #[cfg(windows)]
+        let cover_login = at_login && self.call.expanded();
+        #[cfg(not(windows))]
+        let cover_login = false;
+
         let before = self.settings.clone();
         match &mut self.screen {
             Screen::Chat(chat) => {
                 chat.ui(ui, &mut self.settings, &mut self.images);
+                if chat.call_lab_requested() {
+                    self.call.open();
+                    ui.ctx().request_repaint();
+                }
                 if chat.logout_requested() {
                     self.want_logout = true;
                 }
             }
-            Screen::Login(login) => {
+            Screen::Login(login) if !cover_login => {
                 if let Some(action) = login_ui(ui, login, &mut self.settings.save_token) {
                     match action {
                         LoginAction::Submit(tok) => self.start_login(tok, true),
+                        LoginAction::CallLab => {
+                            self.call.open();
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
+            Screen::Login(_) => {}
         }
         if self.want_logout {
             self.want_logout = false;
             self.logout();
+        }
+        #[cfg(windows)]
+        {
+            let modal = ui.ctx().memory(|memory| memory.top_modal_layer().is_some())
+                || egui::Popup::is_any_open(ui.ctx())
+                || matches!(&self.screen, Screen::Chat(chat) if chat.call_lab_obscured());
+            self.call.sync(_frame, ui.ctx(), call_area.filter(|_| !modal));
         }
         if self.settings != before {
             self.settings.apply(ui.ctx());
@@ -513,6 +566,10 @@ fn login_ui(ui: &mut egui::Ui, login: &mut Login, keep: &mut bool) -> Option<Log
                     };
                     ui.with_layout(Layout::top_down(Align::Center), |ui| {
                         ui.label(RichText::new(saved_note).small().color(p.faint));
+                        ui.add_space(8.0);
+                        if ui.small_button("Call Lab").clicked() {
+                            action = Some(LoginAction::CallLab);
+                        }
                     });
                 });
         });
