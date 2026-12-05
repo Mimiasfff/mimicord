@@ -22,6 +22,7 @@ mod notify;
 mod paste;
 mod profile;
 mod settings;
+mod sound;
 mod theme;
 #[cfg(windows)]
 mod token;
@@ -138,6 +139,7 @@ struct GuiApp {
     settings: Settings,
     settings_dirty: bool,
     images: Images,
+    sound: sound::Player,
     tray: Option<Tray>,
     hidden: bool,
     /// Current window title, so we only update it when it changes.
@@ -175,6 +177,7 @@ impl GuiApp {
             settings,
             settings_dirty: false,
             images,
+            sound: sound::Player::default(),
             tray,
             hidden: false,
             title: APP_NAME.into(),
@@ -361,6 +364,8 @@ impl eframe::App for GuiApp {
                     ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
                 }
             }
+            let alerts = std::mem::take(&mut chat.client.alerts);
+            self.sound.alert(self.settings.sound, &alerts);
             badge = chat.client.store.mentioned.len();
             typing_active = chat.client.store.typing.values().flatten().count() > 0;
         }

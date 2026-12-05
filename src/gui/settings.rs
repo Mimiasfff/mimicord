@@ -43,6 +43,7 @@ pub struct Settings {
     pub locally_ungrouped_servers: Vec<String>,
     pub collapsed_discord_folders: Vec<String>,
     pub notifications: bool,
+    pub sound: crate::sound::SoundMode,
     pub close_to_tray: bool,
     /// Remember the token (encrypted) between launches.
     pub save_token: bool,
@@ -69,6 +70,7 @@ impl Default for Settings {
             locally_ungrouped_servers: Vec::new(),
             collapsed_discord_folders: Vec::new(),
             notifications: true,
+            sound: crate::sound::SoundMode::All,
             close_to_tray: true,
             save_token: false,
             keybinds: crate::keybinds::defaults(),
@@ -391,6 +393,18 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
 
                     card(ui, "Notifications", |ui| {
                         ui.checkbox(&mut s.notifications, "Desktop notifications for DMs and mentions");
+                        ui.horizontal(|ui| {
+                            use crate::sound::SoundMode;
+                            ui.label("Sound");
+                            ui.selectable_value(&mut s.sound, SoundMode::All, "All messages")
+                                .on_hover_text("New messages in chats you aren't looking at");
+                            ui.selectable_value(&mut s.sound, SoundMode::Pings, "Pings & DMs")
+                                .on_hover_text("DMs, @mentions and @everyone");
+                            ui.selectable_value(&mut s.sound, SoundMode::Off, "Off");
+                            if ui.small_button("▶ Test").clicked() {
+                                crate::sound::play();
+                            }
+                        });
                         ui.checkbox(&mut s.close_to_tray, "Closing the window keeps Mimicord running in the tray");
                     });
                 }
