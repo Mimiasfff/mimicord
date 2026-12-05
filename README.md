@@ -71,10 +71,16 @@ With that setting, the executables are under `$env:CARGO_TARGET_DIR\release`. Th
 
 ### Offline Windows installer
 
-Build the GUI with `cargo build --locked --release --bin mimicord-gui`, then
-compile `packaging/windows/setup.iss` with Inno Setup. The installer bundles
-`target/release/mimicord-gui.exe` and writes the setup EXE to `dist/windows/setup`.
-Set `MIMICORD_RELEASE_EXE` if your GUI executable is in another folder.
+Each release includes `Mimicord-<version>-Setup.exe`, which installs without
+downloading anything. It installs into the same folder as `mimicord-setup.exe`
+(`%LOCALAPPDATA%\Mimicord`), with the desktop app, the terminal client and the
+updater, so **Settings → Updates** keeps working afterwards.
+
+To build it yourself, run `cargo build --locked --release --bins`, then compile
+`packaging/windows/setup.iss` with Inno Setup 6
+(`ISCC.exe /DAppVersion=0.1.6 packaging\windows\setup.iss`). The setup EXE is
+written to `dist/windows/setup`. Set `MIMICORD_BIN_DIR` if the `.exe` files
+aren't in `target\release`.
 
 ## Build on Arch Based Systems
 
