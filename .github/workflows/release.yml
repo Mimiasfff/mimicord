@@ -39,10 +39,25 @@ jobs:
           Copy-Item target/release/mimicord.exe       dist/
           Copy-Item target/release/mimicord-setup.exe dist/
 
+      # The offline installer: everything above in one Setup.exe.
+      - name: Build offline installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$version" packaging\windows\setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "dist/windows/setup/Mimicord-$version-Setup.exe" dist/
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/*
+          path: dist/*.exe
 
   build-linux:
     runs-on: ubuntu-latest
