@@ -23,6 +23,8 @@ use crate::images::Images;
 use crate::keybinds::{self, Action as KeyAction};
 use crate::media::{self, Look, paint_status};
 use crate::paste;
+use crate::sound;
+use mimicord::client::Source;
 use crate::settings::{MessageLayout, Settings, settings_ui};
 use crate::theme::{self, LOGO_URI, mix, semibold};
 
@@ -119,6 +121,8 @@ struct ChannelRow {
     presence: Option<Presence>,
     group_icon: Option<String>,
     category: Option<(String, String)>,
+    /// For DMs: the per-person/group notification sound rule key.
+    sound_key: Option<String>,
 }
 
 impl Chat {
@@ -683,6 +687,7 @@ impl Chat {
         let mut toggle_folder = None;
         let mut create_folder = None;
         let mut mark_everything = false;
+        let mut sounds = settings.sounds.clone();
         let has_unread = !self.client.store.unread.is_empty() || !self.client.store.mentioned.is_empty();
         let mut folder_rows = vec![Vec::new(); folders.len()];
         let mut slots = Vec::new();
@@ -717,6 +722,9 @@ impl Chat {
                     ui.close();
                 }
                 if !is_home {
+                    ui.menu_button("Notification sound", |ui| {
+                        sound::rule_menu(ui, &mut sounds, Source::Server(row.id.clone()).key(), &row.name);
+                    });
                     if ui.button("Copy server ID").clicked() {
                         ui.ctx().copy_text(row.id.clone());
                         ui.close();
@@ -798,6 +806,9 @@ impl Chat {
         if mark_everything {
             self.mark_all_read();
         }
+        if sounds != settings.sounds {
+            settings.sounds = sounds;
+        }
         if let Some(index) = toggle_folder {
             let name = &folders[index].name;
             if let Some(folder) = settings.server_folders.iter_mut().find(|folder| &folder.name == name) {
@@ -845,7 +856,7 @@ impl Chat {
 
     // ---------------------------------------------------------------- sidebar
 
-    fn sidebar(&mut self, ui: &mut Ui, settings: &Settings, images: &mut Images) {
+    fn sidebar(&mut self, ui: &mut Ui, settings: &mut Settings, images: &mut Images) {
         let p = theme::p();
         egui::Panel::bottom("me")
             .resizable(false)
@@ -898,6 +909,13 @@ impl Chat {
                     category: c.parent_id.as_deref().and_then(|id| {
                         g.category_name(id).map(|name| (id.to_string(), name.to_string()))
                     }),
+                    sound_key: if !is_dm {
+                        None
+                    } else if c.recipients.len() + c.recipient_ids.len() > 1 {
+                        Some(Source::Group(c.id.clone()).key())
+                    } else {
+                        store.dm_user(c).map(|u| Source::User(u.to_string()).key())
+                    },
                 }
             })
             .collect();
@@ -952,7 +970,15 @@ impl Chat {
                 } else {
                     previous_category = None;
                 }
-                if channel_row(ui, row, is_dm, settings.round_avatars, images).clicked() {
+                let response = channel_row(ui, row, is_dm, settings.round_avatars, images);
+                if let Some(key) = &row.sound_key {
+                    response.context_menu(|ui| {
+                        ui.menu_button("Notification sound", |ui| {
+                            sound::rule_menu(ui, &mut settings.sounds, key.clone(), &row.label);
+                        });
+                    });
+                }
+                if response.clicked() {
                     clicked = Some(row.id.clone());
                 }
             }
@@ -1136,7 +1162,7 @@ impl Chat {
 
     // ----------------------------------------------------------- member list
 
-    fn members_panel(&mut self, ui: &mut Ui, settings: &Settings, images: &mut Images) {
+    fn members_panel(&mut self, ui: &mut Ui, settings: &mut Settings, images: &mut Images) {
         let p = theme::p();
         let store = &self.client.store;
         let Some(list) = &store.member_list else { return };
@@ -1179,6 +1205,11 @@ impl Chat {
                             continue;
                         }
                         crate::profile::show(&resp, images, id, name, None, hash.as_deref(), store);
+                        resp.context_menu(|ui| {
+                            ui.menu_button("Notification sound", |ui| {
+                                sound::rule_menu(ui, &mut settings.sounds, Source::User(id.clone()).key(), name);
+                            });
+                        });
                         let rect = outer.shrink2(vec2(8.0, 1.0));
                         let hovered = resp.hovered();
                         if hovered {

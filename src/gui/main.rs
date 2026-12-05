@@ -365,7 +365,7 @@ impl eframe::App for GuiApp {
                 }
             }
             let alerts = std::mem::take(&mut chat.client.alerts);
-            self.sound.alert(self.settings.sound, &alerts);
+            self.sound.alert(&self.settings.sounds, &alerts);
             badge = chat.client.store.mentioned.len();
             typing_active = chat.client.store.typing.values().flatten().count() > 0;
         }
