@@ -4,7 +4,7 @@ A lightweight third-party Discord client in Rust (egui/eframe desktop GUI + a
 ratatui terminal build + an installer/updater). "yes discord but no suck."
 Current version: **0.1.3**.
 
-This file is for whoever picks the project up next (e.g. ChatGPT/Codex). Read
+This file is for whoever picks the project up next. Read
 it fully before editing. The **local source folder is the source of truth** and
 is edited by more than one tool — always re-read a file before changing it; do
 not assume the state from memory.
