@@ -378,13 +378,13 @@ pub fn rule_menu(ui: &mut egui::Ui, settings: &mut SoundSettings, key: String, n
     let mut mode = rule.mode;
     let mut sound = rule.sound.clone();
 
-    ui.label(egui::RichText::new("Play a sound for").small().weak());
+    ui.label(egui::RichText::new("Play a sound for").size(12.5).color(crate::theme::p().muted));
     ui.radio_value(&mut mode, None, format!("Default ({})", default_mode.label()));
     for m in [SoundMode::All, SoundMode::Pings, SoundMode::Off] {
         ui.radio_value(&mut mode, Some(m), m.label());
     }
     ui.separator();
-    ui.label(egui::RichText::new("Sound").small().weak());
+    ui.label(egui::RichText::new("Sound").size(12.5).color(crate::theme::p().muted));
     ui.radio_value(&mut sound, None, format!("Default ({})", display_name(settings.sound.as_deref())));
     let mut choices: Vec<Option<String>> = vec![Some(String::new())];
     choices.extend(list().into_iter().map(Some));
@@ -437,26 +437,38 @@ pub fn sound_picker(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debu
     });
 }
 
-fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).small().color(crate::theme::p().faint));
+use crate::settings::{choice, hint, primary_button};
+
+/// A rounded row inside a card, for list items.
+fn list_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let p = crate::theme::p();
+    egui::Frame::new()
+        .fill(crate::theme::mix(p.input, p.bg, 0.35))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
 }
 
 /// Settings: when to play, which sound, and the cooldown.
 pub fn settings_ui(ui: &mut egui::Ui, s: &mut SoundSettings, sounds: &[String]) {
-    egui::Grid::new("sound_grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+    egui::Grid::new("sound_grid").num_columns(2).spacing([24.0, 14.0]).show(ui, |ui| {
         ui.label("Play for");
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut s.mode, SoundMode::All, SoundMode::All.label())
+            choice(ui, &mut s.mode, SoundMode::All, SoundMode::All.label())
                 .on_hover_text("New messages in chats you aren't looking at");
-            ui.selectable_value(&mut s.mode, SoundMode::Pings, SoundMode::Pings.label())
+            choice(ui, &mut s.mode, SoundMode::Pings, SoundMode::Pings.label())
                 .on_hover_text("DMs, @mentions and @everyone");
-            ui.selectable_value(&mut s.mode, SoundMode::Off, SoundMode::Off.label());
+            choice(ui, &mut s.mode, SoundMode::Off, SoundMode::Off.label());
         });
         ui.end_row();
         ui.label("Sound");
         ui.horizontal(|ui| {
             sound_picker(ui, "default_sound", &mut s.sound, sounds, false);
-            if ui.button("▶").on_hover_text("Play").clicked() {
+            if ui.button("▶ Play").clicked() {
                 play(s.sound.as_deref());
             }
         });
@@ -465,29 +477,40 @@ pub fn settings_ui(ui: &mut egui::Ui, s: &mut SoundSettings, sounds: &[String]) 
         ui.add(egui::Slider::new(&mut s.cooldown_secs, 0..=600).suffix(" s"));
         ui.end_row();
     });
+    ui.add_space(4.0);
     hint(ui, "Each server or person plays at most one sound per cooldown, so busy chats don't spam you.");
 }
 
 /// Settings: imported sounds, with play / save a copy / remove.
 pub fn library_ui(ui: &mut egui::Ui, s: &mut SoundSettings, sounds: &[String]) {
+    let p = crate::theme::p();
     let mut removed = None;
+    ui.spacing_mut().item_spacing.y = 8.0;
     let mut row = |ui: &mut egui::Ui, sound: Option<&String>| {
-        ui.horizontal(|ui| {
-            ui.label(display_name(sound.map(String::as_str)));
-            if ui.small_button("▶").on_hover_text("Play").clicked() {
-                play(sound.map(String::as_str));
-            }
-            if ui.small_button("Save a copy…").clicked() {
-                export_dialog(ui.ctx(), sound.cloned());
-            }
-            if let Some(name) = sound
-                && ui.small_button("Remove").clicked()
-            {
-                match delete(name) {
-                    Ok(()) => removed = Some(name.clone()),
-                    Err(e) => set_status(format!("Couldn't remove {name}: {e:#}")),
+        list_row(ui, |ui| {
+            ui.horizontal(|ui| {
+                let name = display_name(sound.map(String::as_str));
+                ui.label(egui::RichText::new(name).family(crate::theme::semibold()).color(p.strong));
+                if sound.is_none() {
+                    ui.label(egui::RichText::new("built in").size(12.0).color(p.muted));
                 }
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(name) = sound
+                        && ui.button("Remove").clicked()
+                    {
+                        match delete(name) {
+                            Ok(()) => removed = Some(name.clone()),
+                            Err(e) => set_status(format!("Couldn't remove {name}: {e:#}")),
+                        }
+                    }
+                    if ui.button("Save a copy…").clicked() {
+                        export_dialog(ui.ctx(), sound.cloned());
+                    }
+                    if ui.button("▶").on_hover_text("Play").clicked() {
+                        play(sound.map(String::as_str));
+                    }
+                });
+            });
         });
     };
     row(ui, None);
@@ -509,50 +532,58 @@ pub fn library_ui(ui: &mut egui::Ui, s: &mut SoundSettings, sounds: &[String]) {
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("Add sounds…").clicked() {
+        if primary_button(ui, true, "Add sounds…").clicked() {
             import_dialog(ui.ctx());
         }
         if ui.button("Open sounds folder").clicked() {
             open_folder();
         }
     });
-    hint(ui, &format!("Formats: {}. Up to 5 MB each.", FORMATS.join(", ").to_uppercase()));
+    hint(ui, format!("Formats: {}. Up to 5 MB each.", FORMATS.join(", ").to_uppercase()));
     if let Some(text) = status() {
-        hint(ui, &text);
+        ui.label(egui::RichText::new(text).color(p.accent_text()));
     }
 }
 
 /// Settings: the per-server and per-person rules.
 pub fn rules_ui(ui: &mut egui::Ui, s: &mut SoundSettings, sounds: &[String]) {
+    let p = crate::theme::p();
     if s.rules.is_empty() {
-        hint(ui, "Right-click a server icon or a DM to give it its own sound, or mute it.");
+        hint(ui, "Right-click a server icon, a DM or a member to give them their own sound, or mute them.");
         return;
     }
     let default_mode = s.mode;
     let mut remove = None;
-    egui::Grid::new("sound_rules").num_columns(4).spacing([12.0, 8.0]).show(ui, |ui| {
-        for (key, rule) in s.rules.iter_mut() {
-            let kind = match key.split(':').next() {
-                Some("server") => "Server",
-                Some("group") => "Group",
-                _ => "Person",
-            };
-            let name = if rule.name.is_empty() { key.as_str() } else { rule.name.as_str() };
-            ui.label(name).on_hover_text(kind);
-            let shown = rule.mode.map_or_else(|| format!("Default ({})", default_mode.label()), |m| m.label().to_string());
-            egui::ComboBox::from_id_salt(("rule_mode", key.as_str())).selected_text(shown).show_ui(ui, |ui| {
-                ui.selectable_value(&mut rule.mode, None, "Default");
-                for m in [SoundMode::All, SoundMode::Pings, SoundMode::Off] {
-                    ui.selectable_value(&mut rule.mode, Some(m), m.label());
-                }
+    ui.spacing_mut().item_spacing.y = 8.0;
+    for (key, rule) in s.rules.iter_mut() {
+        let kind = match key.split(':').next() {
+            Some("server") => "Server",
+            Some("group") => "Group DM",
+            _ => "Person",
+        };
+        let name = if rule.name.is_empty() { key.clone() } else { rule.name.clone() };
+        list_row(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&name).family(crate::theme::semibold()).color(p.strong));
+                ui.label(egui::RichText::new(kind).size(12.0).color(p.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reset").on_hover_text("Back to the default sound settings").clicked() {
+                        remove = Some(key.clone());
+                    }
+                });
             });
-            sound_picker(ui, ("rule_sound", key.as_str()), &mut rule.sound, sounds, true);
-            if ui.small_button("✕").on_hover_text("Back to default").clicked() {
-                remove = Some(key.clone());
-            }
-            ui.end_row();
-        }
-    });
+            ui.horizontal(|ui| {
+                let shown = rule.mode.map_or_else(|| format!("Default ({})", default_mode.label()), |m| m.label().to_string());
+                egui::ComboBox::from_id_salt(("rule_mode", key.as_str())).width(170.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut rule.mode, None, "Default");
+                    for m in [SoundMode::All, SoundMode::Pings, SoundMode::Off] {
+                        ui.selectable_value(&mut rule.mode, Some(m), m.label());
+                    }
+                });
+                sound_picker(ui, ("rule_sound", key.as_str()), &mut rule.sound, sounds, true);
+            });
+        });
+    }
     if let Some(key) = remove {
         s.rules.remove(&key);
     }

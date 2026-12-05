@@ -248,25 +248,25 @@ fn can_install(release: &Release) -> Result<(), String> {
     }
 }
 
-/// The Updates settings tab.
-pub fn settings_ui(ui: &mut egui::Ui, check_on_start: &mut bool, token_draft: &mut String) {
+/// The Updates tab: version, checking and installing.
+pub fn version_ui(ui: &mut egui::Ui, check_on_start: &mut bool) {
+    use crate::settings::{hint, primary_button};
     let p = crate::theme::p();
-    let faint = |t: &str| RichText::new(t.to_string()).small().color(p.faint);
 
-    egui::Grid::new("update_info").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+    egui::Grid::new("update_info").num_columns(2).spacing([24.0, 12.0]).show(ui, |ui| {
         ui.label("Installed");
-        ui.label(RichText::new(format!("Mimicord {}", update::current_version())).color(p.strong));
+        ui.label(RichText::new(format!("Mimicord {}", update::current_version())).family(crate::theme::semibold()).color(p.strong));
         ui.end_row();
         ui.label("Updates from");
         ui.hyperlink_to(update::repo(), format!("https://github.com/{}/releases", update::repo()));
         ui.end_row();
     });
-    ui.add_space(8.0);
+    ui.add_space(12.0);
 
     let state = state();
+    let busy = matches!(state, State::Checking | State::Working(_));
     ui.horizontal(|ui| {
-        let busy = matches!(state, State::Checking | State::Working(_));
-        if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+        if primary_button(ui, !busy, "Check for updates").clicked() {
             check();
         }
         if busy {
@@ -274,77 +274,74 @@ pub fn settings_ui(ui: &mut egui::Ui, check_on_start: &mut bool, token_draft: &m
         }
     });
     ui.add_space(4.0);
+    let status = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
+        ui.label(RichText::new(text).size(14.5).color(color));
+    };
     match &state {
         State::Idle => {}
-        State::Checking => {
-            ui.label("Checking GitHub…");
-        }
-        State::UpToDate => {
-            ui.label(format!("You're up to date ({}).", update::current_version()));
-        }
-        State::Failed(e) => {
-            ui.colored_label(p.red, e);
-        }
-        State::Working(text) => {
-            ui.label(text);
-        }
+        State::Checking => status(ui, "Checking GitHub…", p.text),
+        State::UpToDate => status(ui, &format!("✓ You're up to date ({}).", update::current_version()), p.green),
+        State::Failed(e) => status(ui, e, p.red),
+        State::Working(text) => status(ui, text, p.text),
         State::Installed(tag) => {
-            ui.label(format!("{tag} is installed. Restart Mimicord to use it."));
+            status(ui, &format!("✓ {tag} is installed. Restart Mimicord to use it."), p.green);
             #[cfg(target_os = "linux")]
-            if ui.button("Restart now").clicked() {
+            if primary_button(ui, true, "Restart now").clicked() {
                 linux::restart();
             }
         }
         State::Available(release) => {
-            ui.label(RichText::new(format!("Mimicord {} is available.", release.tag)).color(p.strong));
-            match can_install(release) {
-                Ok(()) => {
-                    if ui.button(RichText::new("Update now").color(p.accent_text())).clicked() {
-                        install(release);
-                    }
-                }
-                Err(why) => {
-                    ui.label(faint(&why));
-                }
-            }
+            status(ui, &format!("Mimicord {} is available.", release.tag), p.strong);
             ui.horizontal(|ui| {
-                ui.hyperlink_to("Release page", &release.url);
+                if can_install(release).is_ok() && primary_button(ui, true, "Update now").clicked() {
+                    install(release);
+                }
+                if ui.button("Release page").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&release.url));
+                }
             });
+            if let Err(why) = can_install(release) {
+                hint(ui, why);
+            }
             if !release.notes.trim().is_empty() {
-                egui::CollapsingHeader::new("What's new").default_open(true).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        ui.label(release.notes.trim());
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(RichText::new("What's new").family(crate::theme::semibold()))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            ui.label(release.notes.trim());
+                        });
                     });
-                });
             }
         }
     }
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(4.0);
     ui.checkbox(check_on_start, "Check for updates when Mimicord starts");
+}
 
-    ui.add_space(10.0);
-    ui.label(RichText::new("Private repo access").color(p.muted));
+/// The Updates tab: the GitHub token for a private repo.
+pub fn access_ui(ui: &mut egui::Ui, token_draft: &mut String) {
+    use crate::settings::{hint, primary_button};
     match token() {
-        Some((_, from)) => {
-            ui.label(faint(&format!("Using {from}.")));
-        }
-        None => {
-            ui.label(faint("No GitHub token found. A private repo needs one with read access to its contents."));
-        }
+        Some((_, from)) => hint(ui, format!("Using {from}.")),
+        None => hint(ui, "No GitHub token found. A private repo needs one with read access to its contents."),
     }
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(token_draft).password(true).hint_text("GitHub token").desired_width(220.0));
-        if ui.add_enabled(!token_draft.trim().is_empty(), egui::Button::new("Save")).clicked() {
+        ui.add(egui::TextEdit::singleline(token_draft).password(true).hint_text("Paste a GitHub token").desired_width(220.0));
+        if primary_button(ui, !token_draft.trim().is_empty(), "Save").clicked() {
             match save_token(token_draft) {
                 Ok(()) => token_draft.clear(),
                 Err(e) => set_state(State::Failed(format!("Couldn't save the token: {e}"))),
             }
         }
-        if token_file().is_some_and(|p| p.exists()) && ui.button("Forget saved token").clicked() {
-            forget_token();
-        }
     });
+    if token_file().is_some_and(|p| p.exists()) && ui.button("Forget saved token").clicked() {
+        forget_token();
+    }
 }
 
 /// A slim bar across the top when a new version is available or installed.
