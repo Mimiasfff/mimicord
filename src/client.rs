@@ -53,12 +53,41 @@ pub struct Notification {
     pub context: Option<String>,
 }
 
-/// A new message from someone else in a chat you aren't looking at, so the UI
-/// can play a sound. `Ping` is a DM, an @mention or @everyone/@here.
+/// How loud a new message is: `Ping` is a DM, an @mention or @everyone/@here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Alert {
+pub enum AlertKind {
     Message,
     Ping,
+}
+
+/// Where a message came from, for per-server/per-person sound rules and cooldowns.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Server(String),
+    /// A one-to-one DM, keyed by the other person.
+    User(String),
+    /// A group DM, keyed by its channel.
+    Group(String),
+}
+
+impl Source {
+    /// A stable settings key such as `server:123`.
+    pub fn key(&self) -> String {
+        match self {
+            Source::Server(id) => format!("server:{id}"),
+            Source::User(id) => format!("user:{id}"),
+            Source::Group(id) => format!("group:{id}"),
+        }
+    }
+}
+
+/// A new message from someone else in a chat you aren't looking at, so the UI
+/// can play a sound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub kind: AlertKind,
+    pub source: Source,
+    pub author_id: String,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -307,6 +336,22 @@ impl Client {
         })
     }
 
+    /// The server a channel belongs to, or the DM person/group it is.
+    fn source_of(&self, cid: &str, author_id: &str) -> Source {
+        if let Some(dm) = self.store.guilds.first().filter(|g| g.id == DM_ID).and_then(|g| g.channels.iter().find(|c| c.id == cid)) {
+            return if dm.recipients.len() + dm.recipient_ids.len() > 1 {
+                Source::Group(cid.to_string())
+            } else {
+                Source::User(self.store.dm_user(dm).unwrap_or(author_id).to_string())
+            };
+        }
+        match self.store.guilds.iter().find(|g| g.channels.iter().any(|c| c.id == cid)) {
+            Some(g) => Source::Server(g.id.clone()),
+            // Unknown channel (e.g. a thread we haven't loaded): treat as the author.
+            None => Source::User(author_id.to_string()),
+        }
+    }
+
     /// A human-readable preview of a message for notifications and replies.
     fn preview(&self, m: &Message) -> String {
         let text = crate::format::render_content(m, &self.store);
@@ -366,6 +411,8 @@ impl Client {
                 let avatar_url = avatar_cdn(&m.author);
                 let preview = self.preview(&m);
                 let context = if is_dm { None } else { self.channel_context(&cid) };
+                let author_id = m.author.id.clone();
+                let source = self.source_of(&cid, &author_id);
                 let looking_here = self.focused && self.open.as_deref() == Some(cid.as_str());
                 let is_new = self.store.insert_message(m);
                 if is_new && !from_me && !looking_here {
@@ -375,7 +422,11 @@ impl Client {
                             self.store.mentioned.insert(cid.clone());
                         }
                     }
-                    self.alerts.push(if pinged || is_dm { Alert::Ping } else { Alert::Message });
+                    self.alerts.push(Alert {
+                        kind: if pinged || is_dm { AlertKind::Ping } else { AlertKind::Message },
+                        source: source.clone(),
+                        author_id: author_id.clone(),
+                    });
                     // Notify on DMs and mentions (including server mentions),
                     // like Discord's default.
                     if pinged || is_dm {
