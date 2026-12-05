@@ -22,6 +22,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::images::Images;
 use crate::keybinds::{self, Action as KeyAction};
 use crate::media::{self, Look, paint_status};
+use crate::paste;
 use crate::settings::{MessageLayout, Settings, settings_ui};
 use crate::theme::{self, LOGO_URI, mix, semibold};
 
@@ -222,6 +223,39 @@ impl Chat {
         self.focus_input = true;
     }
 
+    /// Ctrl+V: attaches a pasted image or files copied in a file manager.
+    /// These events are removed before the text boxes see them, so a list of
+    /// copied files isn't also pasted as text. Ordinary text pastes untouched.
+    fn take_pasted_files(&mut self, ctx: &egui::Context) {
+        let mut files = Vec::new();
+        let mut failed = None;
+        ctx.input_mut(|i| {
+            i.events.retain(|ev| match ev {
+                egui::Event::PasteImage(image) => {
+                    match paste::save_image(image) {
+                        Ok(path) => files.push(path),
+                        Err(e) => failed = Some(format!("Couldn't attach the pasted image: {e:#}")),
+                    }
+                    false
+                }
+                egui::Event::Paste(text) => match paste::copied_files(text) {
+                    Some(paths) => {
+                        files.extend(paths);
+                        false
+                    }
+                    None => true,
+                },
+                _ => true,
+            });
+        });
+        if let Some(msg) = failed {
+            self.client.status = msg;
+        }
+        if !files.is_empty() {
+            self.add_files(files);
+        }
+    }
+
     /// Opens the OS file picker. `media_only` filters to images and videos.
     fn open_file_picker(&mut self, ctx: &egui::Context, media_only: bool) {
         if self.pick_rx.is_some() {
@@ -257,6 +291,9 @@ impl Chat {
             ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() && self.client.open.is_some() {
             self.add_files(dropped);
+        }
+        if self.client.open.is_some() && !self.settings_open && !self.switcher_open {
+            self.take_pasted_files(ui.ctx());
         }
         if !self.settings_open && ui.input(|i| i.key_pressed(Key::Escape) && i.modifiers == Modifiers::NONE) {
             if self.switcher_open {

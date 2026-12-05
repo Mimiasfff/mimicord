@@ -19,6 +19,7 @@ mod markdown;
 mod media;
 mod message_text;
 mod notify;
+mod paste;
 mod profile;
 mod settings;
 mod theme;
