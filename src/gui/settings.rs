@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Frame, Rect, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::{self, LOGO_URI, ThemeName, semibold};
@@ -184,15 +184,86 @@ impl Settings {
 /// A titled, rounded card section.
 fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     let p = theme::p();
-    ui.add_space(14.0);
-    ui.label(RichText::new(title).size(13.0).family(semibold()).color(p.muted));
-    ui.add_space(6.0);
+    ui.add_space(22.0);
+    ui.label(RichText::new(title).size(15.0).family(semibold()).color(p.strong));
+    ui.add_space(8.0);
     let tint = theme::mix(p.bg, p.strong, if p.light { 0.0 } else { 0.05 });
     let fill = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), if p.light { 174 } else { 158 });
-    Frame::new().fill(fill).stroke(Stroke::new(1.0, p.glass_border())).corner_radius(12).inner_margin(14).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add(ui);
-    });
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, p.glass_border()))
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(18, 16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// Help text under a setting: readable, but quieter than the setting itself.
+pub fn hint(ui: &mut Ui, text: impl Into<String>) {
+    let p = theme::p();
+    ui.label(RichText::new(text.into()).size(13.0).color(p.muted));
+}
+
+/// The main action in a section: filled with the accent color.
+pub fn primary_button(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
+    let p = theme::p();
+    let label = RichText::new(text).family(semibold()).color(p.accent_ink());
+    let button = egui::Button::new(label).fill(p.accent).stroke(Stroke::NONE).corner_radius(8);
+    ui.add_enabled(enabled, button).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One option of a choice (like Cozy / Compact): a button, filled when chosen.
+pub fn choice<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, text: &str) -> egui::Response {
+    let p = theme::p();
+    let selected = *current == value;
+    let label = RichText::new(text).color(if selected { p.accent_ink() } else { p.text });
+    let mut button = egui::Button::new(label).corner_radius(8);
+    if selected {
+        button = button.fill(p.accent).stroke(Stroke::NONE);
+    }
+    let response = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        *current = value;
+    }
+    response
+}
+
+/// A destructive action such as Log out.
+pub fn danger_button(ui: &mut Ui, text: &str) -> egui::Response {
+    let p = theme::p();
+    let label = RichText::new(text).family(semibold()).color(Color32::WHITE);
+    ui.add(egui::Button::new(label).fill(p.red).stroke(Stroke::NONE).corner_radius(8))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Roomier spacing and raised, outlined buttons for the settings panel only.
+fn settings_style(ui: &mut Ui) {
+    let p = theme::p();
+    let style = ui.style_mut();
+    style.spacing.item_spacing = vec2(10.0, 10.0);
+    style.spacing.button_padding = vec2(14.0, 7.0);
+    style.spacing.interact_size.y = 32.0;
+    style.spacing.icon_width = 20.0;
+    style.spacing.icon_width_inner = 12.0;
+    style.spacing.icon_spacing = 8.0;
+    style.spacing.slider_width = 220.0;
+    style.spacing.combo_width = 180.0;
+
+    let raised = theme::mix(p.input, p.strong, if p.light { 0.04 } else { 0.09 });
+    let outline = theme::mix(p.border(), p.strong, if p.light { 0.15 } else { 0.22 });
+    let w = &mut style.visuals.widgets;
+    for (state, fill, stroke) in [
+        (&mut w.inactive, raised, Stroke::new(1.0, outline)),
+        (&mut w.hovered, theme::mix(raised, p.accent, 0.22), Stroke::new(1.0, p.accent)),
+        (&mut w.active, theme::mix(raised, p.accent, 0.4), Stroke::new(1.0, p.accent)),
+        (&mut w.open, theme::mix(raised, p.accent, 0.22), Stroke::new(1.0, p.accent)),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = stroke;
+    }
 }
 
 /// A clickable color swatch. Returns true when clicked.
@@ -264,6 +335,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
     let accent = Color32::from_rgb(s.accent[0], s.accent[1], s.accent[2]);
     let page_id = ui.make_persistent_id("settings_page");
     let mut page = ui.data(|data| data.get_temp::<SettingsPage>(page_id)).unwrap_or_default();
+    settings_style(ui);
     ui.set_width((ui.ctx().content_rect().width() - 56.0).clamp(260.0, 508.0));
     let width = ui.available_width();
     ui.horizontal(|ui| {
@@ -275,8 +347,9 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
             ui.label(RichText::new(format!("Mimicord {}", env!("CARGO_PKG_VERSION"))).small().color(p.faint));
         });
     });
-    ui.add_space(12.0);
+    ui.add_space(16.0);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (value, label) in [
             (SettingsPage::Appearance, "Appearance"),
             (SettingsPage::Chat, "Chat"),
@@ -285,15 +358,18 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
             (SettingsPage::Account, "Account"),
         ] {
             let active = page == value;
-            let text = RichText::new(label).family(semibold()).color(if active { p.accent_text() } else { p.muted });
-            let fill = if active { theme::mix(p.input, p.accent, 0.17) } else { p.input };
-            if ui.add(egui::Button::new(text).fill(fill).selected(active)).clicked() {
+            let text = RichText::new(label).family(semibold()).color(if active { p.accent_ink() } else { p.text });
+            let mut button = egui::Button::new(text).corner_radius(18);
+            if active {
+                button = button.fill(p.accent).stroke(Stroke::NONE);
+            }
+            if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 page = value;
             }
         }
     });
     ui.data_mut(|data| data.insert_temp(page_id, page));
-    ui.add_space(6.0);
+    ui.add_space(10.0);
     ui.separator();
     let content_height = (max_h - 100.0).max(120.0);
     egui::ScrollArea::vertical()
@@ -329,7 +405,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                     });
 
                     card(ui, "Scale and text", |ui| {
-                        egui::Grid::new("size_grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                        egui::Grid::new("size_grid").num_columns(2).spacing([24.0, 14.0]).show(ui, |ui| {
                             ui.label("Zoom");
                             ui.add(
                                 egui::Slider::new(&mut s.ui_scale, 0.75..=1.5)
@@ -342,9 +418,9 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                             ui.end_row();
                         });
                     });
-                    ui.add_space(12.0);
+                    ui.add_space(22.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Reset to defaults").clicked() {
+                        if ui.button("Reset appearance to defaults").clicked() {
                             // Keep the account/login-related flags; only reset appearance.
                             let (nt, tray, save) = (s.notifications, s.close_to_tray, s.save_token);
                             let folders = std::mem::take(&mut s.server_folders);
@@ -364,22 +440,22 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                 }
                 SettingsPage::Chat => {
                     card(ui, "Chat layout", |ui| {
-                        egui::Grid::new("layout_grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                        egui::Grid::new("layout_grid").num_columns(2).spacing([24.0, 14.0]).show(ui, |ui| {
                             ui.label("Messages");
                             ui.horizontal(|ui| {
-                                ui.selectable_value(&mut s.layout, MessageLayout::Cozy, "Cozy").on_hover_text("Avatars and grouped messages");
-                                ui.selectable_value(&mut s.layout, MessageLayout::Compact, "Compact")
+                                choice(ui, &mut s.layout, MessageLayout::Cozy, "Cozy").on_hover_text("Avatars and grouped messages");
+                                choice(ui, &mut s.layout, MessageLayout::Compact, "Compact")
                                     .on_hover_text("One line per message, fits more");
                             });
                             ui.end_row();
                             ui.label("Avatars");
                             ui.horizontal(|ui| {
-                                ui.selectable_value(&mut s.round_avatars, true, "Round");
-                                ui.selectable_value(&mut s.round_avatars, false, "Square");
+                                choice(ui, &mut s.round_avatars, true, "Round");
+                                choice(ui, &mut s.round_avatars, false, "Square");
                             });
                             ui.end_row();
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         ui.checkbox(&mut s.show_timestamps, "Show timestamps");
                         ui.checkbox(&mut s.remember_last_channel, "Reopen the last channel when switching servers")
                             .on_hover_text("Remembers channels for the current session");
@@ -389,11 +465,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                         ui.checkbox(&mut s.load_images, "Load images (pictures, icons, embeds, GIFs)");
                         ui.add_enabled(s.load_images, egui::Checkbox::new(&mut s.animate_gifs, "Play GIFs automatically"));
                         ui.checkbox(&mut s.show_members, "Show member list in servers");
-                        ui.label(
-                            RichText::new("Turning images or GIFs off uses less memory, CPU and bandwidth.")
-                                .small()
-                                .color(p.faint),
-                        );
+                        hint(ui, "Turning images or GIFs off uses less memory, CPU and bandwidth.");
                     });
 
                     card(ui, "Notifications", |ui| {
@@ -412,30 +484,31 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                     });
                 }
                 SettingsPage::Updates => {
-                    card(ui, "Updates", |ui| {
+                    card(ui, "Version", |ui| crate::updatecheck::version_ui(ui, &mut s.check_updates));
+                    card(ui, "Private repo access", |ui| {
                         // The token box's text lives in egui memory, never in settings.json.
                         let id = ui.make_persistent_id("update_token_draft");
                         let mut draft = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
-                        crate::updatecheck::settings_ui(ui, &mut s.check_updates, &mut draft);
+                        crate::updatecheck::access_ui(ui, &mut draft);
                         ui.data_mut(|d| d.insert_temp(id, draft));
                     });
                 }
                 SettingsPage::Account => {
                     card(ui, "Signed in as", |ui| {
-                        ui.label(RichText::new(account).color(p.text));
+                        ui.label(RichText::new(account).size(16.0).family(semibold()).color(p.strong));
                         ui.add_enabled(
                             crate::token::available(),
                             egui::Checkbox::new(&mut s.save_token, "Stay signed in on this device"),
                         );
-                        ui.label(RichText::new(crate::token::storage_note()).small().color(p.faint));
-                        ui.add_space(6.0);
-                        let btn = egui::Button::new(RichText::new("Log out").family(semibold()).color(Color32::WHITE)).fill(p.red).corner_radius(8);
-                        if ui.add(btn).clicked() {
+                        hint(ui, crate::token::storage_note());
+                        ui.add_space(10.0);
+                        if danger_button(ui, "Log out").clicked() {
                             logout = true;
                         }
                     });
                 }
             }
+            ui.add_space(20.0);
         });
     logout
 }
