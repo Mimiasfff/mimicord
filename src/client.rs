@@ -53,6 +53,14 @@ pub struct Notification {
     pub context: Option<String>,
 }
 
+/// A new message from someone else in a chat you aren't looking at, so the UI
+/// can play a sound. `Ping` is a DM, an @mention or @everyone/@here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    Message,
+    Ping,
+}
+
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Event sender that can also wake the UI thread (needed by the GUI, which
@@ -110,6 +118,8 @@ pub struct Client {
     last_typing: Option<Instant>,
     /// Notifications raised this frame, drained by the UI.
     pub notifications: Vec<Notification>,
+    /// Sound alerts raised this frame, drained by the UI.
+    pub alerts: Vec<Alert>,
     /// True while the app window has focus (suppresses notifications and unread).
     pub focused: bool,
 }
@@ -138,6 +148,7 @@ impl Client {
             gif_error: None,
             last_typing: None,
             notifications: Vec::new(),
+            alerts: Vec::new(),
             focused: true,
         })
     }
@@ -364,6 +375,7 @@ impl Client {
                             self.store.mentioned.insert(cid.clone());
                         }
                     }
+                    self.alerts.push(if pinged || is_dm { Alert::Ping } else { Alert::Message });
                     // Notify on DMs and mentions (including server mentions),
                     // like Discord's default.
                     if pinged || is_dm {
