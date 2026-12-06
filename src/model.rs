@@ -145,6 +145,23 @@ pub struct EmbedName {
     pub name: String,
 }
 
+/// A name/value field in a rich (bot) embed.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct EmbedField {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct EmbedFooter {
+    #[serde(default)]
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Embed {
     #[serde(rename = "type", default)]
@@ -167,6 +184,10 @@ pub struct Embed {
     pub thumbnail: Option<EmbedMedia>,
     #[serde(default)]
     pub video: Option<EmbedMedia>,
+    #[serde(default)]
+    pub fields: Vec<EmbedField>,
+    #[serde(default)]
+    pub footer: Option<EmbedFooter>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -207,9 +228,30 @@ pub struct ReplyTo {
     pub content: String,
 }
 
+/// A message action row, button, or nested layout component.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageComponent {
+    #[serde(rename = "type")]
+    pub kind: u8,
+    #[serde(default)]
+    pub style: u8,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub components: Vec<MessageComponent>,
+    #[serde(default)]
+    pub accessory: Option<Box<MessageComponent>>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Message {
     pub id: String,
+    #[serde(rename = "type", default)]
+    pub kind: u8,
     pub channel_id: String,
     pub author: User,
     #[serde(default)]
@@ -223,6 +265,8 @@ pub struct Message {
     #[serde(default)]
     pub embeds: Vec<Embed>,
     #[serde(default)]
+    pub components: Vec<MessageComponent>,
+    #[serde(default)]
     pub sticker_items: Vec<StickerItem>,
     #[serde(default)]
     pub mentions: Vec<User>,
@@ -234,6 +278,14 @@ pub struct Message {
     pub referenced_message: Option<Box<ReplyTo>>,
 }
 
+/// A custom server emoji used in someone's custom status (rendered as an image).
+#[derive(Debug, Clone)]
+pub struct StatusEmoji {
+    pub name: String,
+    pub id: String,
+    pub animated: bool,
+}
+
 /// Online status and what someone is doing, from presence updates.
 #[derive(Debug, Clone, Default)]
 pub struct Presence {
@@ -243,6 +295,9 @@ pub struct Presence {
     pub activity: Option<String>,
     pub activities: Vec<String>,
     pub spotify: Option<SpotifyTrack>,
+    /// A custom (image) emoji on the custom status, shown before the text.
+    /// Unicode status emoji are kept inline in the text instead.
+    pub custom_emoji: Option<StatusEmoji>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +311,7 @@ impl Presence {
     pub fn from_json(v: &serde_json::Value) -> Self {
         let status = v["status"].as_str().unwrap_or("offline").to_string();
         let mut custom = None;
+        let mut custom_emoji = None;
         let mut activities = Vec::new();
         let mut spotify = None;
         for a in v["activities"].as_array().into_iter().flatten() {
@@ -272,15 +328,23 @@ impl Presence {
             }
             match kind {
                 4 => {
-                    let emoji = a["emoji"]["name"].as_str().filter(|e| e.chars().count() <= 2);
+                    let ej = &a["emoji"];
                     let text = a["state"].as_str().unwrap_or_default();
-                    let s = match emoji {
-                        Some(e) if !text.is_empty() => format!("{e} {text}"),
-                        Some(e) => e.to_string(),
-                        None => text.to_string(),
+                    // Custom (image) emoji have an id; unicode ones just a name.
+                    let emoji = ej["id"].as_str().map(|id| StatusEmoji {
+                        name: ej["name"].as_str().unwrap_or_default().to_string(),
+                        id: id.to_string(),
+                        animated: ej["animated"].as_bool().unwrap_or(false),
+                    });
+                    let prefix = if emoji.is_none() {
+                        ej["name"].as_str().map(|n| format!("{n} ")).unwrap_or_default()
+                    } else {
+                        String::new()
                     };
-                    if !s.is_empty() {
+                    let s = format!("{prefix}{text}").trim().to_string();
+                    if !s.is_empty() || emoji.is_some() {
                         custom = Some(s);
+                        custom_emoji = emoji;
                     }
                 }
                 kind if !name.is_empty() => {
@@ -300,7 +364,7 @@ impl Presence {
         }
         let activity = custom.clone().or_else(|| activities.first().cloned());
         if let Some(custom) = custom { activities.insert(0, custom); }
-        Self { status, activity, activities, spotify }
+        Self { status, activity, activities, spotify, custom_emoji }
     }
 }
 

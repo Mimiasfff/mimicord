@@ -157,6 +157,35 @@ impl Http {
         Ok(())
     }
 
+    /// A user's full profile (bio, pronouns, banner, mutual guilds & friends).
+    /// User accounts only. Returns the raw JSON for the store to parse.
+    pub async fn profile(&self, user_id: &str) -> Result<Value> {
+        let url = format!(
+            "{API}/users/{user_id}/profile?with_mutual_guilds=true&with_mutual_friends=true&with_mutual_friends_count=true"
+        );
+        Ok(self.send(self.client.get(url)).await?.json().await?)
+    }
+
+    /// The private note saved on a user (user accounts only). None if unset.
+    pub async fn note(&self, user_id: &str) -> Result<Option<String>> {
+        let res = self.client.get(format!("{API}/users/@me/notes/{user_id}")).send().await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !res.status().is_success() {
+            bail!("{}", res.status());
+        }
+        let v: Value = res.json().await?;
+        Ok(v["note"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+    }
+
+    /// Saves (or clears, with "") the private note on a user.
+    pub async fn set_note(&self, user_id: &str, note: &str) -> Result<()> {
+        let url = format!("{API}/users/@me/notes/{user_id}");
+        self.send(self.client.put(url).json(&json!({ "note": note }))).await?;
+        Ok(())
+    }
+
     /// Shows "… is typing" to others for ~10 seconds.
     pub async fn typing(&self, channel_id: &str) -> Result<()> {
         self.send(self.client.post(format!("{API}/channels/{channel_id}/typing"))).await?;

@@ -67,9 +67,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let open_call = cfg!(windows) && command.as_deref() == Some("--call-lab");
-    if command.as_deref() == Some("--video-player") {
+    let gif_player = command.as_deref() == Some("--gif-player");
+    if gif_player || command.as_deref() == Some("--video-player") {
         if let Some(source) = args.next()
-            && let Err(error) = video::run(&source)
+            && let Err(error) = video::run(&source, gif_player)
         {
             rfd::MessageDialog::new()
                 .set_title("Mimicord Video")
@@ -506,9 +507,7 @@ fn login_ui(ui: &mut egui::Ui, login: &mut Login, keep: &mut bool) -> Option<Log
                         ui.colored_label(p.red, &login.error);
                     }
                     ui.add_space(16.0);
-                    let saved_note = if *keep {
-                        token::storage_note()
-                    } else if !token::available() {
+                    let saved_note = if *keep || !token::available() {
                         token::storage_note()
                     } else {
                         "Your token stays in memory only and is never saved."

@@ -42,6 +42,26 @@ pub fn show(
     if text.is_empty() {
         return;
     }
+    let options = TextOptions {
+        id: egui::Id::unique(&message.id),
+        broadcast: message.mention_everyone,
+        edited: message.edited_timestamp.is_some(),
+    };
+    render(ui, &message.content, images, look, store, options);
+}
+
+pub(crate) fn show_fragment(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Store) {
+    let options = TextOptions { id: ui.next_auto_id(), broadcast: false, edited: false };
+    render(ui, text, images, look, store, options);
+}
+
+struct TextOptions {
+    id: egui::Id,
+    broadcast: bool,
+    edited: bool,
+}
+
+fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Store, options: TextOptions) {
     let palette = theme::p();
     let font_id = TextStyle::Body.resolve(ui.style());
     let normal = TextFormat {
@@ -57,11 +77,11 @@ pub fn show(
     let mut job = LayoutJob::default();
 
     let spans = ui.ctx().memory_mut(|memory| {
-        memory.caches.cache::<MarkdownCache>().get(message.content.as_str()).clone()
+        memory.caches.cache::<MarkdownCache>().get(text).clone()
     });
     for (index, span) in spans.iter().enumerate() {
         let style = &span.style;
-        let spoiler = egui::Id::unique(("spoiler", &message.id, index, &span.text));
+        let spoiler = egui::Id::unique(("spoiler", options.id, index, &span.text));
         let hidden =
             style.spoiler && !ui.data(|data| data.get_temp::<bool>(spoiler).unwrap_or(false));
         let start = (hidden || style.link.is_some()).then(|| job.text.chars().count());
@@ -140,7 +160,7 @@ pub fn show(
                                         &value[start..offset],
                                         &format,
                                         &mention,
-                                        message.mention_everyone,
+                                        options.broadcast,
                                     );
                                     append_emoji(&mut job, &mut inline, marker, uri, &format);
                                     start = offset + grapheme.len();
@@ -152,7 +172,7 @@ pub fn show(
                             &value[start..],
                             &format,
                             &mention,
-                            message.mention_everyone,
+                            options.broadcast,
                         );
                     }
                     MessagePart::CustomEmoji { name, id, animated } => {
@@ -179,7 +199,7 @@ pub fn show(
             ));
         }
     }
-    if message.edited_timestamp.is_some() {
+    if options.edited {
         job.append(
             " (edited)",
             0.0,

@@ -117,11 +117,45 @@ impl ServerLayout {
     }
 }
 
+/// A server the viewer and the profiled user are both in.
+#[derive(Clone)]
+pub struct MutualGuild {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+/// A friend the viewer and the profiled user have in common.
+#[derive(Clone)]
+pub struct MutualFriend {
+    pub id: String,
+    pub name: String,
+    pub avatar: Option<String>,
+}
+
+/// Rich profile data from /users/{id}/profile plus the viewer's private note.
+#[derive(Clone, Default)]
+pub struct FullProfile {
+    pub bio: Option<String>,
+    pub pronouns: Option<String>,
+    pub banner: Option<String>,
+    pub accent_color: Option<u32>,
+    pub mutual_guilds: Vec<MutualGuild>,
+    pub mutual_friends: Vec<MutualFriend>,
+    pub mutual_friends_count: u32,
+    pub note: Option<String>,
+    /// True once the profile fetch has completed (success or not).
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Store {
     pub me: Option<User>,
     premium_type: Option<u64>,
     pub profiles: HashMap<String, User>,
+    /// Richer profile data fetched from /users/{id}/profile (+ saved note).
+    pub full_profiles: HashMap<String, FullProfile>,
     pub friends: HashSet<String>,
     pub guilds: Vec<Guild>,
     pub server_layout: ServerLayout,
@@ -400,6 +434,7 @@ impl Store {
         self.guild_stickers.clear();
         self.premium_type = d["user"]["premium_type"].as_u64();
         self.profiles.clear();
+        self.full_profiles.clear();
         self.presences.clear();
         self.friends.clear();
         self.server_layout = ServerLayout::from_settings(&d["user_settings"]);
@@ -526,6 +561,75 @@ impl Store {
         }
         self.presences.insert(id, Presence::from_json(d));
         true
+    }
+
+    /// Stores a fetched profile (JSON from /users/{id}/profile) plus its note,
+    /// resolving mutual-guild names/icons from the servers we're in.
+    pub fn set_full_profile(&mut self, user_id: &str, profile: &Value, note: Option<String>) {
+        let up = &profile["user_profile"];
+        let user = &profile["user"];
+        let bio = up["bio"].as_str().or_else(|| user["bio"].as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string);
+        let pronouns = up["pronouns"]
+            .as_str()
+            .or_else(|| user["pronouns"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let banner = up["banner"].as_str().or_else(|| user["banner"].as_str()).map(str::to_string);
+        let accent_color = up["accent_color"].as_u64().or_else(|| user["accent_color"].as_u64()).map(|c| c as u32);
+
+        let mutual_guilds = profile["mutual_guilds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|mg| {
+                let id = mg["id"].as_str()?;
+                let g = self.guilds.iter().find(|g| g.id == id);
+                Some(MutualGuild {
+                    id: id.to_string(),
+                    name: g.map(|g| g.name.clone()).unwrap_or_else(|| "Server".into()),
+                    icon: g.and_then(|g| g.icon.clone()),
+                })
+            })
+            .collect();
+        let mutual_friends: Vec<MutualFriend> = profile["mutual_friends"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|mf| {
+                let id = mf["id"].as_str()?;
+                let name = mf["global_name"].as_str().filter(|s| !s.is_empty()).or_else(|| mf["username"].as_str())?;
+                Some(MutualFriend { id: id.to_string(), name: name.to_string(), avatar: mf["avatar"].as_str().map(str::to_string) })
+            })
+            .collect();
+        let mutual_friends_count = profile["mutual_friends_count"].as_u64().unwrap_or(mutual_friends.len() as u64) as u32;
+
+        self.full_profiles.insert(
+            user_id.to_string(),
+            FullProfile {
+                bio,
+                pronouns,
+                banner,
+                accent_color,
+                mutual_guilds,
+                mutual_friends,
+                mutual_friends_count,
+                note,
+                loaded: true,
+                error: None,
+            },
+        );
+    }
+
+    /// Marks a profile fetch as failed (so the UI stops showing a spinner).
+    pub fn set_profile_error(&mut self, user_id: &str, error: String) {
+        let entry = self.full_profiles.entry(user_id.to_string()).or_default();
+        entry.loaded = true;
+        entry.error = Some(error);
+    }
+
+    /// Updates the cached note after a successful save.
+    pub fn set_cached_note(&mut self, user_id: &str, note: Option<String>) {
+        self.full_profiles.entry(user_id.to_string()).or_default().note = note;
     }
 
     /// Starts tracking the member list for a server (see GUILD_MEMBER_LIST_UPDATE).
@@ -833,9 +937,14 @@ impl Store {
         if let Some(e) = d["edited_timestamp"].as_str() {
             m.edited_timestamp = Some(e.to_string());
         }
-        if let Ok(full) = Message::deserialize(d) {
-            m.attachments = full.attachments;
-            m.embeds = full.embeds;
+        if let Some(attachments) = d.get("attachments").and_then(|value| Deserialize::deserialize(value).ok()) {
+            m.attachments = attachments;
+        }
+        if let Some(embeds) = d.get("embeds").and_then(|value| Deserialize::deserialize(value).ok()) {
+            m.embeds = embeds;
+        }
+        if let Some(components) = d.get("components").and_then(|value| Deserialize::deserialize(value).ok()) {
+            m.components = components;
         }
         true
     }

@@ -91,7 +91,27 @@ fn clean_text(text: &str) -> Cow<'_, str> {
 }
 
 /// Plain-text rendering shared by the terminal and the desktop copy action.
+pub fn boost_announcement(m: &Message) -> Option<String> {
+    if !matches!(m.kind, 8..=11) {
+        return None;
+    }
+    let count = m.content.trim().parse::<u32>().unwrap_or_default();
+    let name = m.author.display();
+    let mut text = if count > 1 {
+        format!("{name} boosted the server {count} times!")
+    } else {
+        format!("{name} boosted the server!")
+    };
+    if m.kind > 8 {
+        text.push_str(&format!(" The server reached Boost Level {}.", m.kind - 8));
+    }
+    Some(text)
+}
+
 pub fn render_content(m: &Message, store: &Store) -> String {
+    if let Some(boost) = boost_announcement(m) {
+        return boost;
+    }
     let mut output = String::with_capacity(m.content.len());
     for part in message_parts(m, store) {
         match part {

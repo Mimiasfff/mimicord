@@ -13,7 +13,7 @@ use eframe::egui::{
     TextEdit, TextStyle, Ui, pos2,
     vec2,
 };
-use mimicord::client::{AppEvent, Client, MAX_UPLOAD};
+use mimicord::client::{AppEvent, Client, MAX_UPLOAD, Upload};
 use mimicord::format::render_content;
 use mimicord::model::{Message, Presence};
 use mimicord::store::{DM_ID, ListItem, Store};
@@ -54,7 +54,7 @@ pub struct Chat {
     settings_open: bool,
     call_lab_requested: bool,
     /// Files waiting to be sent with the next message.
-    pending: Vec<(PathBuf, u64)>,
+    pending: Vec<(Upload, u64)>,
     pick_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     gif_open: bool,
     gif_search: String,
@@ -64,7 +64,10 @@ pub struct Chat {
     sticker_button: Rect,
     composer_rect: Rect,
     status_menu: bool,
-    user_card: Rect,
+    /// Draft text for the custom-status editor in the status menu.
+    status_draft: String,
+    /// Full-size image overlay (the clicked image URL), Discord-style.
+    lightbox: Option<String>,
     logout: bool,
     /// Message we're replying to: (id, author name).
     replying: Option<(String, String)>,
@@ -155,7 +158,8 @@ impl Chat {
             sticker_button: Rect::NOTHING,
             composer_rect: Rect::NOTHING,
             status_menu: false,
-            user_card: Rect::NOTHING,
+            status_draft: String::new(),
+            lightbox: None,
             logout: false,
             replying: None,
             editing: None,
@@ -175,7 +179,7 @@ impl Chat {
     #[cfg(windows)]
     pub fn call_lab_obscured(&self) -> bool {
         self.settings_open || self.switcher_open || self.friends_open || self.new_folder.is_some()
-            || self.gif_open || self.sticker_open || self.emoji_for.is_some() || self.status_menu
+            || self.gif_open || self.sticker_open || self.emoji_for.is_some() || self.status_menu || self.lightbox.is_some()
     }
 
     pub fn logout_requested(&mut self) -> bool {
@@ -220,43 +224,63 @@ impl Chat {
                 self.client.status = format!("You can attach up to {MAX_FILES} files per message.");
                 break;
             }
-            if !self.pending.iter().any(|(p, _)| p == &path) {
-                self.pending.push((path, size));
+            if !self.pending.iter().any(|(file, _)| matches!(file, Upload::File(existing) if existing == &path)) {
+                self.pending.push((Upload::File(path), size));
             }
         }
         self.focus_input = true;
     }
 
-    /// Ctrl+V: attaches a pasted image or files copied in a file manager.
-    /// These events are removed before the text boxes see them, so a list of
-    /// copied files isn't also pasted as text. Ordinary text pastes untouched.
+    /// Attach clipboard images or copied file lists; preserve plain text paste.
     fn take_pasted_files(&mut self, ctx: &egui::Context) {
         let mut files = Vec::new();
-        let mut failed = None;
-        ctx.input_mut(|i| {
-            i.events.retain(|ev| match ev {
+        let mut images = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| match event {
                 egui::Event::PasteImage(image) => {
-                    match paste::save_image(image) {
-                        Ok(path) => files.push(path),
-                        Err(e) => failed = Some(format!("Couldn't attach the pasted image: {e:#}")),
-                    }
+                    images.push(image.clone());
                     false
                 }
-                egui::Event::Paste(text) => match paste::copied_files(text) {
-                    Some(paths) => {
-                        files.extend(paths);
+                egui::Event::Paste(text) => {
+                    if let Some(copied) = paste::copied_files(text) {
+                        files.extend(copied);
                         false
+                    } else {
+                        true
                     }
-                    None => true,
-                },
+                }
                 _ => true,
             });
         });
-        if let Some(msg) = failed {
-            self.client.status = msg;
-        }
         if !files.is_empty() {
             self.add_files(files);
+        }
+        for image in images {
+            self.attach_clipboard_image(&image);
+        }
+    }
+
+    fn attach_clipboard_image(&mut self, image: &egui::ColorImage) {
+        if self.pending.len() >= MAX_FILES {
+            self.client.status = format!("You can attach up to {MAX_FILES} files per message.");
+            return;
+        }
+        let [width, height] = image.resolution();
+        if image.pixels().is_empty() || image.pixels().len() > 24_000_000 {
+            self.client.status = "Clipboard image is empty or too large.".into();
+            return;
+        }
+        let pixels: Vec<u8> = image.pixels().iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+        let mut bytes = Vec::new();
+        use image::ImageEncoder as _;
+        let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        if encoder.write_image(&pixels, width as u32, height as u32, image::ExtendedColorType::Rgba8).is_err() {
+            self.client.status = "Could not read the clipboard image.".into();
+        } else if bytes.len() as u64 > MAX_UPLOAD {
+            self.client.status = "Clipboard image is over Discord's 10 MB upload limit.".into();
+        } else {
+            let size = bytes.len() as u64;
+            self.pending.push((Upload::ClipboardImage(bytes), size));
         }
     }
 
@@ -296,11 +320,15 @@ impl Chat {
         if !dropped.is_empty() && self.client.open.is_some() {
             self.add_files(dropped);
         }
-        if self.client.open.is_some() && !self.settings_open && !self.switcher_open {
+        if self.client.open.is_some() && !self.settings_open && !self.switcher_open
+            && !self.status_menu && !self.friends_open && self.lightbox.is_none() && self.editing.is_none()
+        {
             self.take_pasted_files(ui.ctx());
         }
         if !self.settings_open && ui.input(|i| i.key_pressed(Key::Escape) && i.modifiers == Modifiers::NONE) {
-            if self.switcher_open {
+            if self.lightbox.is_some() {
+                self.lightbox = None;
+            } else if self.switcher_open {
                 self.switcher_open = false;
             } else if self.emoji_for.is_some() {
                 self.emoji_for = None;
@@ -350,9 +378,6 @@ impl Chat {
         }
         if self.sticker_open {
             self.sticker_picker(ui, images);
-        }
-        if self.status_menu {
-            self.status_menu_ui(ui);
         }
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) && self.client.open.is_some() {
             let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, ui.make_persistent_id("drop")));
@@ -411,6 +436,56 @@ impl Chat {
         }
         if self.switcher_open {
             self.quick_switcher(ui, images);
+        }
+
+        // A profile popup may have stashed a fetch/save-note action.
+        match crate::profile::take_pending(ui.ctx()) {
+            Some(crate::profile::ProfileAction::Fetch(id)) => self.client.fetch_profile(&id),
+            Some(crate::profile::ProfileAction::SaveNote(id, text)) => self.client.save_note(&id, &text),
+            None => {}
+        }
+
+        // A clicked image opens the in-app lightbox.
+        if let Some(url) = crate::media::take_lightbox(ui.ctx()) {
+            self.lightbox = Some(url);
+        }
+        if let Some(url) = self.lightbox.clone() {
+            self.image_lightbox(ui, images, &url);
+        }
+    }
+
+    /// Full-size image overlay with an interactive backdrop and keyboard dismissal.
+    fn image_lightbox(&mut self, ui: &mut Ui, images: &mut Images, url: &str) {
+        let available = (ui.ctx().content_rect().size() - vec2(80.0, 104.0)).max(vec2(1.0, 1.0));
+        let uri = images.media(url, true);
+        let response = egui::Modal::new(egui::Id::NULL.with("image_lightbox"))
+            .backdrop_color(Color32::from_black_alpha(220))
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Open in browser").clicked() {
+                        media::open(ui, url);
+                    }
+                    if ui.add_enabled(uri.is_some(), egui::Button::new("Copy image")).clicked() {
+                        self.client.status = if images.copy_image(url) { "Image copied.".into() } else { "Could not copy the image.".into() };
+                    }
+                    if ui.button("Copy link").clicked() {
+                        ui.ctx().copy_text(url.to_string());
+                    }
+                    if ui.button("Close").on_hover_text("Esc").clicked() {
+                        ui.close();
+                    }
+                });
+                ui.vertical_centered(|ui| match uri {
+                    Some(uri) => {
+                        ui.add(egui::Image::from_uri(uri).fit_to_exact_size(available).show_loading_spinner(true));
+                    }
+                    None => {
+                        ui.label(if images.failed(url) { "Image unavailable" } else { "Loading image…" });
+                    }
+                });
+            });
+        if response.should_close() {
+            self.lightbox = None;
         }
     }
 
@@ -1091,44 +1166,87 @@ impl Chat {
         };
         let activity = self.client.store.my_id().and_then(|me| self.client.store.presences.get(me)).and_then(|pr| pr.activity.clone());
         let text_w = (ui.available_width() - 36.0 - 8.0 - 40.0).max(20.0);
-        let row = ui.horizontal(|ui| {
+        let anchor = ui.horizontal(|ui| {
             let uri = images.avatar(id, me.as_ref().and_then(|u| u.avatar.as_deref()));
-            let resp = avatar(ui, uri, settings.round_avatars, &name, id, 36.0);
-            paint_status(ui.painter(), resp.rect.right_bottom() - vec2(4.0, 4.0), 5.0, status, p.user_bar);
-            ui.allocate_ui_with_layout(vec2(text_w, 38.0), Layout::top_down(Align::Min), |ui| {
+            let avatar = avatar(ui, uri, settings.round_avatars, &name, id, 36.0)
+                .interact(Sense::click())
+                .on_hover_text("Change your status");
+            paint_status(ui.painter(), avatar.rect.right_bottom() - vec2(4.0, 4.0), 5.0, status, p.user_bar);
+            let status_button = ui.allocate_ui_with_layout(vec2(text_w, 38.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(text_w);
-                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.spacing_mut().item_spacing.y = 1.0;
                 ui.add(Label::new(RichText::new(&name).family(semibold()).color(p.strong)).truncate());
-                let sub = activity.clone().unwrap_or_else(|| label.to_string());
-                ui.add(Label::new(RichText::new(sub).small().color(p.muted)).truncate());
-            });
+                let (action, description) = match self.client.my_custom_status.as_deref() {
+                    Some(text) => (text, "Edit custom status"),
+                    None => ("Set custom status", activity.as_deref().unwrap_or(label)),
+                };
+                ui.add(egui::Button::new(RichText::new(action).small()).small().truncate())
+                    .on_hover_text(description)
+            }).inner;
             if gear_button(ui).clicked() {
                 self.settings_open = true;
             }
-        });
-        // Clicking avatar or name opens the status menu.
-        let card = row.response.rect;
-        self.user_card = card;
-        let hit = Rect::from_min_max(card.min, pos2(card.right() - 40.0, card.bottom()));
-        let resp = ui.interact(hit, ui.make_persistent_id("me_card"), Sense::click());
-        if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Set your status").clicked() {
-            self.status_menu = !self.status_menu;
-        }
+            if avatar.clicked() || status_button.clicked() {
+                self.status_menu = !self.status_menu;
+                if self.status_menu {
+                    self.status_draft = self.client.my_custom_status.clone().unwrap_or_default();
+                }
+            }
+            status_button
+        }).inner;
+        self.status_menu_ui(&anchor);
     }
 
-    fn status_menu_ui(&mut self, ui: &mut Ui) {
+    fn status_menu_ui(&mut self, anchor: &Response) {
         let p = theme::p();
-        let pos = self.user_card.left_top() - vec2(0.0, 196.0);
-        let area = egui::Area::new(ui.make_persistent_id("status_menu")).order(Order::Foreground).fixed_pos(pos).show(
-            ui.ctx(),
-            |ui| {
+        let mut open = self.status_menu;
+        egui::Popup::from_response(anchor)
+            .align(egui::RectAlign::TOP_START)
+            .gap(6.0)
+            .open_bool(&mut open)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 Frame::new()
                     .fill(p.rail)
                     .corner_radius(12)
                     .inner_margin(8)
                     .shadow(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(120) })
                     .show(ui, |ui| {
-                        ui.set_width(220.0);
+                        ui.set_width(230.0);
+                        // Custom status editor.
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("CUSTOM STATUS").size(10.5).family(semibold()).color(p.faint));
+                        ui.add_space(3.0);
+                        let mut apply = false;
+                        Frame::new().fill(p.input).corner_radius(8).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                            let r = ui.add(
+                                TextEdit::singleline(&mut self.status_draft)
+                                    .hint_text(RichText::new("What's happening?").color(p.faint))
+                                    .desired_width(f32::INFINITY)
+                                    .frame(Frame::NONE),
+                            );
+                            apply = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Set").clicked() {
+                                apply = true;
+                            }
+                            if ui.small_button("Clear").clicked() {
+                                self.status_draft.clear();
+                                self.client.set_custom_status("");
+                                ui.close();
+                            }
+                        });
+                        if apply {
+                            let text = self.status_draft.clone();
+                            self.client.set_custom_status(&text);
+                            ui.close();
+                        }
+                        if let Some(presence) = self.client.store.me.as_ref().and_then(|me| self.client.store.presences.get(&me.id)) {
+                            crate::profile::show_activities(ui, presence, true);
+                        }
+                        ui.add_space(8.0);
                         for (status, label, hint) in [
                             ("online", "Online", ""),
                             ("idle", "Idle", ""),
@@ -1149,15 +1267,12 @@ impl Chat {
                             }
                             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 self.client.set_status(status);
-                                self.status_menu = false;
+                                ui.close();
                             }
                         }
                     });
-            },
-        );
-        if area.response.clicked_elsewhere() && !self.user_card.contains(ui.ctx().pointer_latest_pos().unwrap_or_default()) {
-            self.status_menu = false;
-        }
+            });
+        self.status_menu = open;
     }
 
     // ----------------------------------------------------------- member list
@@ -1228,10 +1343,23 @@ impl Chat {
                         let painter = ui.painter().with_clip_rect(clip);
                         let name_color = if offline { p.faint } else { theme::name_color(id) };
                         let activity = presence.and_then(|pr| pr.activity.as_deref());
+                        let status_emoji = presence.and_then(|pr| pr.custom_emoji.as_ref());
                         let ny = if activity.is_some() { rect.center().y - 8.0 } else { rect.center().y };
                         painter.text(pos2(x, ny), Align2::LEFT_CENTER, name, FontId::new(14.5, semibold()), name_color);
                         if let Some(a) = activity {
-                            painter.text(pos2(x, rect.center().y + 9.0), Align2::LEFT_CENTER, a, FontId::proportional(11.5), p.muted);
+                            let ay = rect.center().y + 9.0;
+                            let mut ax = x;
+                            // A custom (image) emoji on a custom status renders before the text.
+                            if let Some(se) = status_emoji.filter(|_| settings.load_images) {
+                                let ext = if se.animated { "gif" } else { "webp" };
+                                let url = format!("https://cdn.discordapp.com/emojis/{}.{ext}?size=32", se.id);
+                                if let Some(uri) = images.media(&url, false) {
+                                    let erect = Rect::from_center_size(pos2(ax + 7.0, ay), vec2(14.0, 14.0));
+                                    egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, erect);
+                                }
+                                ax += 18.0;
+                            }
+                            painter.text(pos2(ax, ay), Align2::LEFT_CENTER, a, FontId::proportional(11.5), p.muted);
                         }
                     }
                 }
@@ -1398,8 +1526,8 @@ impl Chat {
             let mut remove = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for (i, (path, size)) in self.pending.iter().enumerate() {
-                    let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                for (i, (file, size)) in self.pending.iter().enumerate() {
+                    let fname = file.name().into_owned();
                     let short: String = if fname.chars().count() > 28 { format!("{}…", fname.chars().take(27).collect::<String>()) } else { fname };
                     Frame::new().fill(p.input).corner_radius(10).inner_margin(Margin { left: 10, right: 4, top: 4, bottom: 4 }).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1530,7 +1658,7 @@ impl Chat {
             let sent = if self.pending.is_empty() {
                 self.client.send_reply(&self.input, reply_to)
             } else {
-                let files = self.pending.drain(..).map(|(path, _)| path).collect();
+                let files = self.pending.drain(..).map(|(file, _)| file).collect();
                 self.client.send_with_files(&self.input, files, reply_to)
             };
             if sent {
@@ -1936,7 +2064,12 @@ impl Chat {
                     ui.horizontal_top(|ui| {
                         ui.add_space(18.0);
                         let uri = images.avatar(&m.author.id, m.author.avatar.as_deref());
-                        avatar(ui, uri, settings.round_avatars, m.author.display(), &m.author.id, 40.0);
+                        let profile_avatar = avatar(ui, uri, settings.round_avatars, m.author.display(), &m.author.id, 40.0)
+                            .interact(Sense::click());
+                        crate::profile::show(
+                            &profile_avatar, images, &m.author.id, m.author.display(), Some(&m.author.username),
+                            m.author.avatar.as_deref(), store,
+                        );
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
@@ -1967,6 +2100,44 @@ impl Chat {
                 }
 
                 let rect = Rect::from_min_max(pos2(row_left, top - 2.0), pos2(row_right, ui.min_rect().bottom() + 2.0));
+                // Right-click anywhere on the row for the same actions as the toolbar.
+                let row_resp = ui.interact(rect, ui.make_persistent_id(("msgrow", &m.id)), Sense::hover());
+                row_resp.container_context_menu(|ui| {
+                    ui.set_min_width(170.0);
+                    if ui.button("↩  Reply").clicked() {
+                        row_action = Some(RowAction::Reply { message_id: m.id.clone(), author: m.author.display().to_string() });
+                        ui.close();
+                    }
+                    if ui.button("😀  Add reaction").clicked() {
+                        row_action = Some(RowAction::OpenEmoji { message_id: m.id.clone(), anchor: rect });
+                        ui.close();
+                    }
+                    if !text.is_empty() && ui.button("📋  Copy text").clicked() {
+                        ui.ctx().copy_text(m.content.clone());
+                        ui.close();
+                    }
+                    if ui.button("🔗  Copy message link").clicked() {
+                        let guild = store
+                            .guilds
+                            .iter()
+                            .find(|g| g.id != DM_ID && g.channels.iter().any(|c| c.id == cid))
+                            .map(|g| g.id.as_str())
+                            .unwrap_or("@me");
+                        ui.ctx().copy_text(format!("https://discord.com/channels/{guild}/{cid}/{}", m.id));
+                        ui.close();
+                    }
+                    if mine {
+                        ui.separator();
+                        if ui.button("✏  Edit message").clicked() {
+                            row_action = Some(RowAction::StartEdit { message_id: m.id.clone(), content: m.content.clone() });
+                            ui.close();
+                        }
+                        if ui.button(RichText::new("🗑  Delete message").color(p.red)).clicked() {
+                            row_action = Some(RowAction::Delete { message_id: m.id.clone() });
+                            ui.close();
+                        }
+                    }
+                });
                 let over_toolbar = previous_hover.as_deref() == Some(m.id.as_str())
                     && ui.input(|i| i.pointer.hover_pos().is_some_and(|pointer| {
                         ui.clip_rect().contains(pointer) && message_toolbar_rect(ui, rect, mine).contains(pointer)
@@ -2358,11 +2529,15 @@ type ReactionClick = Option<(String, bool)>;
 
 fn message_body(ui: &mut Ui, m: &Message, text: &str, images: &mut Images, look: Look, store: &Store) -> ReactionClick {
     message_text(ui, m, text, images, look, store);
-    extras(ui, m, images, look)
+    extras(ui, m, images, look, store)
 }
 
 fn message_text(ui: &mut Ui, message: &Message, text: &str, images: &mut Images, look: Look, store: &Store) {
     if text.is_empty() {
+        return;
+    }
+    if matches!(message.kind, 8..=11) {
+        ui.label(RichText::new(text).color(theme::p().strong));
         return;
     }
     if look.images
@@ -2389,17 +2564,24 @@ fn message_text(ui: &mut Ui, message: &Message, text: &str, images: &mut Images,
 
 /// Attachments, embeds, stickers and reactions, shown under the text.
 /// Returns a reaction chip click, if any.
-fn extras(ui: &mut Ui, m: &Message, images: &mut Images, look: Look) -> ReactionClick {
+fn extras(ui: &mut Ui, m: &Message, images: &mut Images, look: Look, store: &Store) -> ReactionClick {
     for a in &m.attachments {
         ui.add_space(4.0);
         media::attachment(ui, images, look, a);
     }
     for e in &m.embeds {
         ui.add_space(4.0);
-        media::embed(ui, images, look, e);
+        media::embed(ui, images, look, e, store);
     }
     for s in &m.sticker_items {
         media::sticker(ui, images, look, s);
+    }
+    if !m.components.is_empty() {
+        ui.add_space(4.0);
+        let guild = store.guilds.iter().find(|g| g.channels.iter().any(|c| c.id == m.channel_id))
+            .filter(|g| g.id != DM_ID).map_or("@me", |g| g.id.as_str());
+        let link = format!("https://discord.com/channels/{guild}/{}/{}", m.channel_id, m.id);
+        media::message_components(ui, &m.components, &link);
     }
     media::reactions(ui, images, look, &m.reactions)
 }
@@ -2430,7 +2612,7 @@ fn compact_message(
                 );
                 message_text(ui, m, text, images, look, store);
             });
-            extras(ui, m, images, look)
+            extras(ui, m, images, look, store)
         })
         .inner
 }
@@ -2941,4 +3123,192 @@ fn channel_title(store: &Store, id: &str) -> (&'static str, String) {
         return ("@", dm.label().to_string());
     }
     ("#", store.channel_names.get(id).cloned().unwrap_or_else(|| "unknown".into()))
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use eframe::egui::{Event, FullOutput, PointerButton, RawInput};
+    use serde_json::json;
+
+    struct Fixture {
+        _runtime: tokio::runtime::Runtime,
+        context: egui::Context,
+        chat: Chat,
+        images: Images,
+        settings: Settings,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let context = egui::Context::default();
+            theme::install_fonts(&context);
+            let (tx, rx) = mimicord::client::channel(None);
+            // The gateway task is queued on a runtime that this fixture never drives.
+            let mut client = Client::start("fixture-only".into(), false, tx, runtime.handle().clone()).unwrap();
+            client.store.on_ready(&json!({
+                "user":{"id":"100","username":"Local tester"},
+                "private_channels":[{"id":"200","type":1,"recipients":[{"id":"300","username":"Fixture author"}]}],
+            }));
+            let message: Message = serde_json::from_value(json!({
+                "id":"400", "channel_id":"200", "content":"Fixture message",
+                "author":{"id":"300","username":"Fixture author"},
+                "attachments":[{"filename":"sample.png","url":"https://example.test/sample.png","width":240,"height":100}],
+                "embeds":[{
+                    "type":"gifv", "url":"https://giphy.com/gifs/sample",
+                    "video":{"url":"https://media.giphy.com/media/sample/giphy.mp4","width":240,"height":100},
+                    "thumbnail":{"url":"https://example.test/poster.png","width":240,"height":100}
+                }],
+            })).unwrap();
+            client.store.add_history("200", vec![message], false);
+            client.store.set_full_profile("300", &json!({"user_profile":{"bio":"Fixture profile bio"}}), None);
+            client.store.on_presence(&json!({
+                "user":{"id":"300"}, "status":"dnd",
+                "activities":[
+                    {"type":4,"state":"Testing profile"},
+                    {"type":2,"name":"Spotify","details":"Fixture track","state":"Fixture artist"},
+                    {"type":0,"name":"Fixture game"}
+                ],
+            }));
+            client.open = Some("200".to_owned());
+            let images = Images::new(context.clone(), runtime.handle().clone(), false);
+            let settings = Settings { load_images: false, ..Settings::default() };
+            Self { _runtime: runtime, context, chat: Chat::new(client, rx), images, settings }
+        }
+
+        fn draw(&mut self, events: Vec<Event>) -> FullOutput {
+            let mut output = self.context.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 820.0))),
+                events,
+                ..RawInput::default()
+            }, |ui| self.chat.ui(ui, &mut self.settings, &mut self.images));
+            output.textures_delta.clear();
+            output
+        }
+
+        fn click(&mut self, at: Pos2, button: PointerButton) -> FullOutput {
+            self.draw(vec![Event::PointerMoved(at)]);
+            let event = |pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+            self.draw(vec![event(true)]);
+            self.draw(vec![event(false)])
+        }
+    }
+
+    fn labels(output: &FullOutput, label: &str) -> Vec<Pos2> {
+        output.shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.job.text == label => {
+                let center = text.visual_bounding_rect().center();
+                shape.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn message_children_receive_left_clicks_and_keep_the_right_click_menu() {
+        let mut fixture = Fixture::new();
+        fixture.draw(vec![]);
+        let output = fixture.draw(vec![]);
+        let author = labels(&output, "Fixture author").into_iter().max_by(|a,b| a.y.total_cmp(&b.y)).unwrap();
+        fixture.click(author, PointerButton::Primary);
+        let profile = fixture.draw(vec![]);
+        for label in ["Fixture profile bio", "Fixture track", "Fixture artist", "Playing Fixture game"] {
+            assert!(!labels(&profile, label).is_empty(), "{label} was missing from the profile");
+        }
+        fixture.click(author, PointerButton::Primary);
+
+        let image = labels(&fixture.draw(vec![]), "Image (images are off)")[0];
+        fixture.click(image, PointerButton::Primary);
+        assert_eq!(fixture.chat.lightbox.as_deref(), Some("https://example.test/sample.png"));
+        let close = labels(&fixture.draw(vec![]), "Close")[0];
+        fixture.click(close, PointerButton::Primary);
+        assert!(fixture.chat.lightbox.is_none());
+
+        fixture.click(image, PointerButton::Secondary);
+        assert!(!labels(&fixture.draw(vec![]), "📋  Copy text").is_empty());
+
+        fixture.click(pos2(1170.0, 500.0), PointerButton::Primary);
+        let gif = labels(&fixture.draw(vec![]), "Image (images are off)")[1];
+        fixture.click(gif, PointerButton::Primary);
+        assert_eq!(fixture.chat.lightbox.as_deref(), Some("https://media.giphy.com/media/sample/giphy.gif"));
+    }
+
+    #[test]
+    fn shows_boost_text_and_formatted_bot_embed_with_action_buttons() {
+        let mut fixture = Fixture::new();
+        let bot = json!({
+            "id":"401", "channel_id":"200", "author":{"id":"500","username":"Test bot"},
+            "embeds":[{"description":"<:verification:123> **Verification Required!**"}],
+            "components":[{"type":1,"components":[
+                {"type":2,"style":3,"label":"Verify","custom_id":"verify"},
+                {"type":2,"style":5,"label":"Help","url":"https://example.test/help"},
+                {"type":2,"style":2,"label":"Disabled","disabled":true,"custom_id":"disabled"}
+            ]}]
+        });
+        let boost = json!({
+            "id":"402", "type":10, "channel_id":"200", "content":"2",
+            "author":{"id":"501","username":"Test booster"}
+        });
+        for value in [bot, boost] {
+            fixture.chat.client.store.insert_message(serde_json::from_value(value).unwrap());
+        }
+        fixture.draw(vec![]);
+        let output = fixture.draw(vec![]);
+        assert!(!labels(&output, "Test booster boosted the server 2 times! The server reached Boost Level 2.").is_empty());
+        assert!(!labels(&output, ":verification: Verification Required!").is_empty());
+        let verify = labels(&output, "Verify")[0];
+        let help = labels(&output, "Help")[0];
+        let disabled = labels(&output, "Disabled")[0];
+        for (at, expected) in [
+            (verify, Some("https://discord.com/channels/@me/200/401")),
+            (help, Some("https://example.test/help")),
+            (disabled, None),
+        ] {
+            let output = fixture.click(at, PointerButton::Primary);
+            let url = output.platform_output.commands.iter().find_map(|cmd| match cmd {
+                egui::OutputCommand::OpenUrl(url) => Some(url.url.as_str()),
+                _ => None,
+            });
+            assert_eq!(url, expected);
+        }
+    }
+
+    #[test]
+    fn pasting_an_image_queues_a_png_and_text_paste_still_works() {
+        let mut fixture = Fixture::new();
+        fixture.chat.focus_input = true;
+        fixture.draw(vec![]);
+        let image = egui::ColorImage::from_rgba_unmultiplied([1, 1], &[34, 68, 102, 255]);
+        fixture.draw(vec![Event::PasteImage(std::sync::Arc::new(image))]);
+        let [(Upload::ClipboardImage(bytes), size)] = fixture.chat.pending.as_slice() else {
+            panic!("Expected one pending clipboard image");
+        };
+        assert_eq!(*size, bytes.len() as u64);
+        let png = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).unwrap().to_rgba8();
+        assert_eq!(png.get_pixel(0, 0).0, [34, 68, 102, 255]);
+        fixture.draw(vec![Event::Paste("Text from clipboard".into())]);
+        assert_eq!(fixture.chat.input, "Text from clipboard");
+    }
+
+    #[test]
+    fn visible_status_button_sets_and_clears_custom_status() {
+        let mut fixture = Fixture::new();
+        fixture.draw(vec![]);
+        let button = labels(&fixture.draw(vec![]), "Set custom status")[0];
+        fixture.click(button, PointerButton::Primary);
+        let field = labels(&fixture.draw(vec![]), "What's happening?")[0];
+        fixture.click(field, PointerButton::Primary);
+        fixture.draw(vec![Event::Text("Checking the tester".into())]);
+        let set = labels(&fixture.draw(vec![]), "Set")[0];
+        fixture.click(set, PointerButton::Primary);
+        assert_eq!(fixture.chat.client.my_custom_status.as_deref(), Some("Checking the tester"));
+
+        let status = labels(&fixture.draw(vec![]), "Checking the tester")[0];
+        fixture.click(status, PointerButton::Primary);
+        let clear = labels(&fixture.draw(vec![]), "Clear")[0];
+        fixture.click(clear, PointerButton::Primary);
+        assert_eq!(fixture.chat.client.my_custom_status, None);
+        assert!(fixture.chat.client.store.presences["100"].activity.is_none());
+    }
 }

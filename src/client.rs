@@ -1,6 +1,7 @@
 //! The UI-independent Discord client: owns the cache, reacts to gateway
 //! events and runs REST requests in the background.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,10 +10,10 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel}, watch};
 
 use crate::http::{FavoriteGif, Http};
-use crate::model::{Message, Presence, User};
+use crate::model::{Message, User};
 
 /// A small avatar image URL for a user (their avatar, or Discord's default).
 pub fn avatar_cdn(u: &User) -> String {
@@ -29,6 +30,31 @@ use crate::store::{DM_ID, MEMBER_PAGE_SIZE, Store};
 /// Discord's upload limit for accounts without Nitro.
 pub const MAX_UPLOAD: u64 = 10 * 1024 * 1024;
 
+pub enum Upload {
+    File(PathBuf),
+    ClipboardImage(Vec<u8>),
+}
+
+impl Upload {
+    pub fn name(&self) -> Cow<'_, str> {
+        match self {
+            Self::File(path) => path.file_name().map(|name| name.to_string_lossy()).unwrap_or(Cow::Borrowed("file")),
+            Self::ClipboardImage(_) => Cow::Borrowed("clipboard-image.png"),
+        }
+    }
+
+    fn into_payload(self) -> Result<(String, Vec<u8>), String> {
+        let name = self.name().into_owned();
+        match self {
+            Self::File(path) => {
+                let bytes = std::fs::read(path).map_err(|error| format!("couldn't read {name}: {error}"))?;
+                Ok((name, bytes))
+            }
+            Self::ClipboardImage(bytes) => Ok((name, bytes)),
+        }
+    }
+}
+
 pub enum AppEvent {
     Dispatch { t: String, d: Value },
     Conn(String),
@@ -36,6 +62,8 @@ pub enum AppEvent {
     History { channel_id: String, older: bool, result: Result<Vec<Message>, String> },
     Sent { content: String, result: Result<Message, String> },
     Gifs(Result<Vec<FavoriteGif>, String>),
+    /// A fetched user profile: the /profile JSON plus the saved note.
+    Profile { user_id: String, result: Result<(Value, Option<String>), String> },
     /// A background action (edit, delete, react) failed; show the reason.
     ActionFailed(String),
 }
@@ -128,6 +156,8 @@ pub struct Client {
     /// The channel currently being viewed.
     pub open: Option<String>,
     pub loading: HashSet<String>,
+    /// User ids whose profile fetch is in flight.
+    loading_profiles: HashSet<String>,
     /// Last error / info message for the user.
     pub status: String,
     /// Connection state text, e.g. "Connected".
@@ -136,9 +166,12 @@ pub struct Client {
     pub restore_input: Option<String>,
     /// Outgoing gateway payloads (status, member list subscriptions).
     cmds: UnboundedSender<Value>,
+    presence: watch::Sender<Value>,
     pub bot: bool,
     /// Our own status: "online", "idle", "dnd" or "invisible".
     pub my_status: String,
+    /// Our own custom status text (None = cleared).
+    pub my_custom_status: Option<String>,
     /// Saved GIFs, once loaded.
     pub gifs: Option<Vec<FavoriteGif>>,
     pub gifs_loading: bool,
@@ -153,12 +186,21 @@ pub struct Client {
     pub focused: bool,
 }
 
+fn presence_payload(status: &str, custom: Option<&str>) -> Value {
+    let activities = match custom {
+        Some(text) => json!([{ "type": 4, "name": "Custom Status", "state": text }]),
+        None => json!([]),
+    };
+    json!({ "status": status, "since": 0, "activities": activities, "afk": false })
+}
+
 impl Client {
     /// Starts the gateway connection on `rt` and returns the client.
     pub fn start(token: String, bot: bool, tx: EventTx, rt: Handle) -> anyhow::Result<Self> {
         let http = Http::new(&token, bot)?;
         let (cmds, cmd_rx) = unbounded_channel();
-        rt.spawn(crate::gateway::run(token, bot, tx.clone(), cmd_rx));
+        let (presence, presence_rx) = watch::channel(presence_payload("online", None));
+        rt.spawn(crate::gateway::run(token, bot, tx.clone(), cmd_rx, presence_rx));
         Ok(Self {
             store: Store::default(),
             http,
@@ -166,12 +208,15 @@ impl Client {
             rt,
             open: None,
             loading: HashSet::new(),
+            loading_profiles: HashSet::new(),
             status: String::new(),
             conn: "Connecting…".into(),
             restore_input: None,
             cmds,
+            presence,
             bot,
             my_status: "online".into(),
+            my_custom_status: None,
             gifs: None,
             gifs_loading: false,
             gif_error: None,
@@ -185,17 +230,84 @@ impl Client {
     /// Sets our online status for everyone else (online / idle / dnd / invisible).
     pub fn set_status(&mut self, status: &str) {
         self.my_status = status.to_string();
-        let _ = self.cmds.send(json!({ "op": 3, "d": {
-            "status": status, "since": 0, "activities": [], "afk": false,
-        }}));
+        self.send_presence();
+    }
+
+    /// Sets (or clears, with an empty string) our custom status text.
+    pub fn set_custom_status(&mut self, text: &str) {
+        let text = text.trim();
+        let previous = self.my_custom_status.take();
+        if let Some(presence) = self.store.me.as_ref().and_then(|me| self.store.presences.get_mut(&me.id)) {
+            if let Some(previous) = previous.as_ref() {
+                if presence.activities.first() == Some(previous) {
+                    presence.activities.remove(0);
+                }
+                if presence.activity.as_ref() == Some(previous) {
+                    presence.activity = presence.activities.first().cloned();
+                }
+            }
+            presence.custom_emoji = None;
+        }
+        self.my_custom_status = (!text.is_empty()).then(|| text.chars().take(128).collect());
+        self.send_presence();
+    }
+
+    /// Sends our current status + custom status to the gateway (op 3).
+    fn send_presence(&mut self) {
+        self.presence.send_replace(presence_payload(
+            &self.my_status,
+            self.my_custom_status.as_deref(),
+        ));
         self.set_own_presence();
+    }
+
+    /// Fetches a user's full profile (bio, pronouns, mutuals) and note, once.
+    /// No-op for bots (the endpoint is user-account only).
+    pub fn fetch_profile(&mut self, user_id: &str) {
+        if self.bot || user_id.is_empty() || !user_id.bytes().all(|b| b.is_ascii_digit()) {
+            return;
+        }
+        if self.loading_profiles.contains(user_id) || self.store.full_profiles.get(user_id).is_some_and(|p| p.loaded) {
+            return;
+        }
+        self.loading_profiles.insert(user_id.to_string());
+        let (http, tx, id) = (self.http.clone(), self.tx.clone(), user_id.to_string());
+        self.rt.spawn(async move {
+            let result = async {
+                let profile = http.profile(&id).await.map_err(|e| e.to_string())?;
+                // A missing note isn't an error.
+                let note = http.note(&id).await.unwrap_or(None);
+                Ok::<_, String>((profile, note))
+            }
+            .await;
+            tx.send(AppEvent::Profile { user_id: id, result });
+        });
+    }
+
+    /// Saves (or clears) the private note on a user; updates the cache optimistically.
+    pub fn save_note(&mut self, user_id: &str, text: &str) {
+        if self.bot {
+            return;
+        }
+        let trimmed = text.trim();
+        let note = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self.store.set_cached_note(user_id, note.clone());
+        let (http, tx, id, body) = (self.http.clone(), self.tx.clone(), user_id.to_string(), trimmed.to_string());
+        self.rt.spawn(async move {
+            if let Err(e) = http.set_note(&id, &body).await {
+                tx.send(AppEvent::ActionFailed(format!("Couldn't save note: {e}")));
+            }
+        });
     }
 
     fn set_own_presence(&mut self) {
         if let Some(me) = self.store.my_id().map(str::to_string) {
             let shown = if self.my_status == "invisible" { "offline" } else { self.my_status.as_str() };
-            let activity = self.store.presences.get(&me).and_then(|p| p.activity.clone());
-            self.store.presences.insert(me, Presence { status: shown.to_string(), activity, ..Presence::default() });
+            let presence = self.store.presences.entry(me).or_default();
+            presence.status = shown.to_string();
+            if let Some(text) = &self.my_custom_status {
+                presence.activity = Some(text.clone());
+            }
         }
     }
 
@@ -238,7 +350,7 @@ impl Client {
     }
 
     /// Sends a message with files attached. Files are read in the background.
-    pub fn send_with_files(&mut self, content: &str, files: Vec<PathBuf>, reply_to: Option<String>) -> bool {
+    pub fn send_with_files(&mut self, content: &str, files: Vec<Upload>, reply_to: Option<String>) -> bool {
         let Some(cid) = self.open.clone() else {
             self.status = "Open a channel first.".into();
             return false;
@@ -247,19 +359,10 @@ impl Client {
         self.status = format!("Uploading {} file{}…", files.len(), if files.len() == 1 { "" } else { "s" });
         let (http, tx) = (self.http.clone(), self.tx.clone());
         self.rt.spawn(async move {
-            let mut loaded = Vec::new();
-            let mut error = None;
-            for path in &files {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-                // Files are capped at MAX_UPLOAD, so a plain read is quick.
-                match std::fs::read(path) {
-                    Ok(bytes) => loaded.push((name, bytes)),
-                    Err(e) => error = Some(format!("couldn't read {name}: {e}")),
-                }
-            }
-            let result = match error {
-                Some(e) => Err(e),
-                None => http.send_files(&cid, &content, &loaded, reply_to.as_deref()).await.map_err(|e| e.to_string()),
+            let loaded: Result<Vec<_>, _> = files.into_iter().map(Upload::into_payload).collect();
+            let result = match loaded {
+                Ok(loaded) => http.send_files(&cid, &content, &loaded, reply_to.as_deref()).await.map_err(|e| e.to_string()),
+                Err(error) => Err(error),
             };
             tx.send(AppEvent::Sent { content, result });
         });
@@ -315,6 +418,14 @@ impl Client {
                         self.gif_error = Some(format!("Couldn't load saved GIFs: {e}"));
                         self.gifs.get_or_insert_with(Vec::new);
                     }
+                }
+                true
+            }
+            AppEvent::Profile { user_id, result } => {
+                self.loading_profiles.remove(&user_id);
+                match result {
+                    Ok((profile, note)) => self.store.set_full_profile(&user_id, &profile, note),
+                    Err(e) => self.store.set_profile_error(&user_id, e),
                 }
                 true
             }

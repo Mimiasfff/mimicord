@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::{mpsc::UnboundedReceiver, watch};
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
@@ -42,10 +42,15 @@ enum Exit {
     Fatal(String),
 }
 
-/// `cmds` carries outgoing gateway payloads from the app (status changes,
-/// member list subscriptions). They are queued while reconnecting.
-pub async fn run(token: String, bot: bool, tx: EventTx, mut cmds: UnboundedReceiver<Value>) {
-    let mut status = "online".to_string();
+/// `cmds` carries outgoing gateway requests such as member list subscriptions.
+/// Presence retains only the newest selection.
+pub async fn run(
+    token: String,
+    bot: bool,
+    tx: EventTx,
+    mut cmds: UnboundedReceiver<Value>,
+    mut presence: watch::Receiver<Value>,
+) {
     let mut session: Option<Session> = None;
     let mut seq: Option<u64> = None;
     let mut backoff = 1u64;
@@ -55,7 +60,7 @@ pub async fn run(token: String, bot: bool, tx: EventTx, mut cmds: UnboundedRecei
             return;
         }
         let _ = tx.send(AppEvent::Conn("Connecting…".into()));
-        match connect_once(&token, bot, &mut session, &mut seq, &tx, &mut cmds, &mut status).await {
+        match connect_once(&token, bot, &mut session, &mut seq, &tx, &mut cmds, &mut presence).await {
             Ok(Exit::Reconnect) => {
                 backoff = 1;
                 sleep(Duration::from_millis(500)).await;
@@ -79,7 +84,7 @@ fn text(v: Value) -> WsMessage {
     WsMessage::Text(v.to_string().into())
 }
 
-fn identify(token: &str, bot: bool, status: &str) -> Value {
+fn identify(token: &str, bot: bool, presence: &Value) -> Value {
     let properties = json!({
         "os": std::env::consts::OS,
         "browser": "Mimicord",
@@ -90,12 +95,13 @@ fn identify(token: &str, bot: bool, status: &str) -> Value {
             "token": token,
             "intents": BOT_INTENTS,
             "properties": properties,
+            "presence": presence,
         }})
     } else {
         json!({ "op": 2, "d": {
             "token": token,
             "properties": properties,
-            "presence": { "status": status, "since": 0, "activities": [], "afk": false },
+            "presence": presence,
             "compress": false,
         }})
     }
@@ -108,7 +114,7 @@ async fn connect_once(
     seq: &mut Option<u64>,
     tx: &EventTx,
     cmds: &mut UnboundedReceiver<Value>,
-    status: &mut String,
+    presence: &mut watch::Receiver<Value>,
 ) -> Result<Exit> {
     let url = match session {
         Some(s) => format!("{}{QUERY}", s.resume_url.trim_end_matches('/')),
@@ -134,7 +140,7 @@ async fn connect_once(
     // 2. Resume the old session if we have one, otherwise identify fresh.
     let first = match (session.as_ref(), *seq) {
         (Some(s), Some(n)) => json!({ "op": 6, "d": { "token": token, "session_id": s.id, "seq": n }}),
-        _ => identify(token, bot, status),
+        _ => identify(token, bot, &presence.borrow_and_update()),
     };
     sink.send(text(first)).await?;
 
@@ -143,17 +149,20 @@ async fn connect_once(
     let jitter = (nanos % 1000) as f64 / 1000.0;
     let mut next_beat = Instant::now() + interval.mul_f64(jitter);
     let mut acked = true;
+    let mut ready = false;
 
     loop {
         tokio::select! {
-            cmd = cmds.recv() => {
+            cmd = cmds.recv(), if ready => {
                 let Some(cmd) = cmd else { return Ok(Exit::Fatal("client closed".into())) };
-                if cmd["op"].as_u64() == Some(3)
-                    && let Some(s) = cmd["d"]["status"].as_str()
-                {
-                    *status = s.to_string();
-                }
                 sink.send(text(cmd)).await?;
+            }
+            changed = presence.changed(), if ready => {
+                if changed.is_err() {
+                    return Ok(Exit::Fatal("client closed".into()));
+                }
+                let update = json!({ "op": 3, "d": &*presence.borrow_and_update() });
+                sink.send(text(update)).await?;
             }
             _ = sleep_until(next_beat) => {
                 if !acked {
@@ -180,6 +189,7 @@ async fn connect_once(
                                 let t = p.t.unwrap_or_default();
                                 match t.as_str() {
                                     "READY" => {
+                                        ready = true;
                                         *session = Some(Session {
                                             id: p.d["session_id"].as_str().unwrap_or_default().to_string(),
                                             resume_url: p.d["resume_gateway_url"].as_str().unwrap_or("wss://gateway.discord.gg").to_string(),
@@ -187,6 +197,8 @@ async fn connect_once(
                                         let _ = tx.send(AppEvent::Conn("Connected".into()));
                                     }
                                     "RESUMED" => {
+                                        presence.mark_changed();
+                                        ready = true;
                                         let _ = tx.send(AppEvent::Conn("Connected (resumed)".into()));
                                     }
                                     _ => {}
@@ -233,5 +245,57 @@ async fn connect_once(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio_tungstenite::accept_async;
+
+    #[test]
+    fn resume_sends_latest_dnd_and_custom_status_to_the_gateway() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut session = Some(Session {
+                    id: "fixture-session".into(),
+                    resume_url: format!("ws://{}", listener.local_addr().unwrap()),
+                });
+                let mut seq = Some(1);
+                let (tx, _events) = crate::client::channel(None);
+                let (_commands, mut commands) = unbounded_channel();
+                let desired = json!({"status":"dnd", "since":0, "afk":false, "activities":[
+                    {"type":4, "name":"Custom Status", "state":"Fixture status"}
+                ]});
+                let (_publisher, mut presence) = watch::channel(desired.clone());
+                let peer = async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut ws = accept_async(stream).await.unwrap();
+                    ws.send(text(json!({"op":10,"d":{"heartbeat_interval":40000}}))).await.unwrap();
+                    let first = ws.next().await.unwrap().unwrap();
+                    let first: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+                    assert_eq!(first["op"], 6);
+                    ws.send(text(json!({"op":0,"t":"RESUMED","s":2,"d":{}}))).await.unwrap();
+                    loop {
+                        let update = ws.next().await.unwrap().unwrap();
+                        let update: Value = serde_json::from_str(update.to_text().unwrap()).unwrap();
+                        if update["op"] == 3 {
+                            assert_eq!(update["d"], desired);
+                            break;
+                        }
+                    }
+                    ws.send(text(json!({"op":7}))).await.unwrap();
+                };
+                let (outcome, ()) = tokio::join!(
+                    connect_once("fixture", false, &mut session, &mut seq, &tx, &mut commands, &mut presence),
+                    peer,
+                );
+                assert!(matches!(outcome, Ok(Exit::Reconnect)));
+            }).await.unwrap();
+        });
     }
 }

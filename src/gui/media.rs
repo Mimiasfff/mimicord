@@ -111,24 +111,63 @@ fn is_video_attachment(a: &Attachment) -> bool {
         })
 }
 
-fn is_animated_image_url(url: &str) -> bool {
+pub fn is_animated_image_url(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|url| {
         url.path().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif") || ext.eq_ignore_ascii_case("webp"))
     })
 }
 
 /// A lazily-loaded image that keeps its aspect ratio and opens full size on click.
-fn picture(ui: &mut Ui, images: &mut Images, look: Look, fetch: &str, full: &str, size: Vec2, animate: bool) -> Response {
-    let response = image_preview(ui, images, look, fetch, size, animate);
+/// Shows an image. On click it opens the in-app lightbox when `lightbox` is
+/// true (the `full` URL is an image), or the browser otherwise (a web page).
+#[allow(clippy::too_many_arguments)]
+fn picture(
+    ui: &mut Ui,
+    images: &mut Images,
+    look: Look,
+    fetch: &str,
+    full: &str,
+    size: Vec2,
+    lightbox: bool,
+) -> Response {
+    let response = image_preview(ui, images, look, fetch, size, look.animate);
     if response.clicked() {
-        open(ui, full);
+        if lightbox {
+            open_lightbox(ui.ctx(), full);
+        } else {
+            open(ui, full);
+        }
     }
     response
+}
+
+// --- In-app image lightbox: a click stashes the URL; the chat view reads it. ---
+
+fn lightbox_id() -> egui::Id {
+    egui::Id::NULL.with("mimicord_lightbox_req")
+}
+
+#[derive(Clone, Default)]
+struct LightboxReq(String);
+
+/// Requests the full-size image overlay for `url`.
+pub fn open_lightbox(ctx: &egui::Context, url: &str) {
+    if !url.is_empty() {
+        ctx.data_mut(|d| d.insert_temp(lightbox_id(), LightboxReq(url.to_string())));
+    }
+}
+
+/// Takes a pending lightbox request (the image URL), if any.
+pub fn take_lightbox(ctx: &egui::Context) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<LightboxReq>(lightbox_id())).map(|r| r.0).filter(|s| !s.is_empty())
 }
 
 fn image_preview(ui: &mut Ui, images: &mut Images, look: Look, fetch: &str, size: Vec2, animate: bool) -> Response {
     let p = theme::p();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let r = CornerRadius::same(8);
     ui.painter().rect_filled(rect, r, p.input);
     let note = |ui: &Ui, text: &str| {
@@ -167,12 +206,12 @@ pub fn attachment(ui: &mut Ui, images: &mut Images, look: Look, a: &Attachment) 
         } else {
             resized(src, size)
         };
-        picture(ui, images, look, &fetch, &a.url, size, animated && look.animate).on_hover_text(&a.filename);
+        picture(ui, images, look, &fetch, if animated || a.url.is_empty() { &fetch } else { &a.url }, size, true).on_hover_text(&a.filename);
         return;
     }
     if is_video_attachment(a) && !a.url.is_empty() {
         let size = fit(a.width.unwrap_or(400), a.height.unwrap_or(225), MAX);
-        video_preview(ui, images, look, None, &a.url, &a.url, size);
+        video_preview(ui, images, look, None, Clip { page: &a.url, source: &a.url, looped: false }, size);
         ui.label(RichText::new(&a.filename).small().color(p.muted));
         return;
     }
@@ -215,9 +254,15 @@ fn play_overlay(ui: &Ui, rect: Rect) {
     ));
 }
 
+struct Clip<'a> {
+    page: &'a str,
+    source: &'a str,
+    looped: bool,
+}
+
 fn video_preview(
     ui: &mut Ui, images: &mut Images, look: Look, preview: Option<&EmbedMedia>,
-    target: &str, source: &str, size: Vec2,
+    clip: Clip<'_>, size: Vec2,
 ) {
     let response = if let Some(image) = preview {
         image_preview(ui, images, look, &resized(media_src(image), size), size, false)
@@ -226,17 +271,17 @@ fn video_preview(
         ui.painter().rect_filled(rect, 8, theme::p().input);
         response.on_hover_cursor(CursorIcon::PointingHand)
     };
-    let playable = crate::video::supports_preview(source);
+    let playable = crate::video::supports_preview(clip.source);
     if response.clicked() {
-        if !playable || crate::video::open(source).is_err() {
-            open(ui, target);
+        if !playable || crate::video::open(clip.source, clip.looped).is_err() {
+            open(ui, clip.page);
         }
     }
     play_overlay(ui, response.rect);
     response.on_hover_text(if playable { "Play in Mimicord" } else { "Open video in browser" });
 }
 
-pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed) {
+pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed, store: &mimicord::store::Store) {
     let p = theme::p();
     let page = e.url.as_deref().unwrap_or_default();
 
@@ -244,25 +289,21 @@ pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed) {
     let video = e.video.as_ref();
     let video_url = if page.is_empty() { video.map_or("", |media| media.url.as_str()) } else { page };
     let video_source = video.map_or(video_url, |media| media.url.as_str());
-    // Prefer the actual GIF over a provider's still thumbnail.
+    // Play GIF files in the lightbox and GIFs encoded as video in the built-in player.
     if e.kind == "gifv" {
         let (w, h) = preview.or(video).map_or((300, 200), |m| (m.width.unwrap_or(300), m.height.unwrap_or(200)));
         let size = fit(w, h, MAX);
-        let image_source = video.and_then(|media| gif_url(&media.url))
-            .or_else(|| preview.filter(|media| is_animated_image_url(&media.url)).map(|media| media.url.clone()))
-            .filter(|url| !images.failed(url));
-        if let Some(source) = image_source.filter(|_| look.animate || preview.is_none()) {
-            let full = if video_url.is_empty() { source.as_str() } else { video_url };
-            picture(ui, images, look, &source, full, size, look.animate);
-        } else if let Some(preview) = preview {
-            let full = if video_url.is_empty() { &preview.url } else { video_url };
-            if look.animate && !video_url.is_empty() {
-                video_preview(ui, images, look, Some(preview), video_url, video_source, size);
-            } else {
-                picture(ui, images, look, &resized(media_src(preview), size), full, size, false);
-            }
-        } else if !video_url.is_empty() {
-            video_preview(ui, images, look, None, video_url, video_source, size);
+        let gif = [video_source, page, preview.map_or("", |image| image.url.as_str()), preview.map_or("", media_src)]
+            .into_iter()
+            .filter_map(gif_url)
+            .find(|url| is_animated_image_url(url) && !images.failed(url) && !images.is_still(url));
+        if let Some(gif) = gif {
+            let fetch = if look.animate { &gif } else { preview.map_or(gif.as_str(), media_src) };
+            picture(ui, images, look, fetch, &gif, size, true);
+        } else if crate::video::supports_preview(video_source) {
+            video_preview(ui, images, look, preview, Clip { page: video_url, source: video_source, looped: true }, size);
+        } else if let Some(image) = preview {
+            picture(ui, images, look, media_src(image), media_src(image), size, true);
         }
         return;
     }
@@ -278,13 +319,19 @@ pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed) {
             } else {
                 resized(media_src(m), size)
             };
-            picture(ui, images, look, &fetch, full, size, animated && look.animate);
+            picture(ui, images, look, &fetch, if animated { &fetch } else { &m.url }, size, true);
         }
         return;
     }
 
     let is_video = (e.kind == "video" || video.is_some()) && !video_url.is_empty();
-    let has_text = e.title.is_some() || e.description.is_some() || e.author.is_some() || e.provider.is_some();
+    let has_footer = e.footer.as_ref().is_some_and(|f| !f.text.is_empty());
+    let has_text = e.title.is_some()
+        || e.description.is_some()
+        || e.author.is_some()
+        || e.provider.is_some()
+        || !e.fields.is_empty()
+        || has_footer;
     if !has_text && preview.is_none() && !is_video {
         return;
     }
@@ -311,34 +358,42 @@ pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed) {
                 ui.label(RichText::new(&a.name).small().family(semibold()).color(p.strong));
             }
             if let Some(t) = &e.title {
-                let resp = ui.add(
-                    Label::new(RichText::new(t).family(semibold()).color(if page.is_empty() { p.strong } else { p.link }))
+                if page.is_empty() {
+                    crate::message_text::show_fragment(ui, &format!("**{t}**"), images, look, store);
+                } else {
+                    let resp = ui.add(
+                        Label::new(RichText::new(t).family(semibold()).color(p.link))
                         .wrap()
                         .sense(Sense::click()),
                 );
-                if !page.is_empty() && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    open(ui, page);
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        open(ui, page);
+                    }
                 }
             }
             if let Some(d) = &e.description {
-                let short: String = d.chars().take(350).collect();
-                let more = if d.chars().count() > 350 { "…" } else { "" };
-                ui.add(Label::new(RichText::new(format!("{short}{more}")).color(p.text)).wrap());
+                let short: String = d.chars().take(4096).collect();
+                let more = if d.chars().count() > 4096 { "…" } else { "" };
+                crate::message_text::show_fragment(ui, &format!("{short}{more}"), images, look, store);
             }
+            // Rich (bot) embed fields: inline fields share a row, others stack.
+            render_fields(ui, &e.fields, images, look, store);
             if is_video {
                 ui.add_space(4.0);
                 let (w, h) = preview.or(video).map_or((400, 225), |m| (m.width.unwrap_or(400), m.height.unwrap_or(225)));
-                video_preview(ui, images, look, preview, video_url, video_source, fit(w, h, MAX));
+                video_preview(ui, images, look, preview, Clip { page: video_url, source: video_source, looped: false }, fit(w, h, MAX));
             } else if let Some(m) = &e.image {
                 ui.add_space(4.0);
                 let size = fit(m.width.unwrap_or(400), m.height.unwrap_or(225), MAX);
-                let full = if page.is_empty() { &m.url } else { page };
-                picture(ui, images, look, &resized(media_src(m), size), full, size, false);
+                picture(ui, images, look, media_src(m), &m.url, size, true);
             } else if let Some(t) = &e.thumbnail {
                 ui.add_space(4.0);
                 let size = fit(t.width.unwrap_or(80), t.height.unwrap_or(80), vec2(80.0, 80.0));
-                let full = if page.is_empty() { &t.url } else { page };
-                picture(ui, images, look, &resized(media_src(t), size), full, size, false);
+                picture(ui, images, look, media_src(t), &t.url, size, true);
+            }
+            if let Some(f) = e.footer.as_ref().filter(|f| !f.text.is_empty()) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&f.text).small().color(p.muted));
             }
         })
         .response;
@@ -348,6 +403,94 @@ pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed) {
         CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 },
         bar,
     );
+}
+
+/// Renders a rich embed's fields. Inline fields share a row (up to 3), others
+/// take a full row — matching how Discord lays bot embeds out.
+fn render_fields(ui: &mut Ui, fields: &[mimicord::model::EmbedField], images: &mut Images, look: Look, store: &mimicord::store::Store) {
+    let mut i = 0;
+    while i < fields.len() {
+        if fields[i].inline {
+            let mut run = 1;
+            while run < 3 && i + run < fields.len() && fields[i + run].inline {
+                run += 1;
+            }
+            ui.add_space(4.0);
+            let slice = &fields[i..i + run];
+            ui.columns(run, |cols| {
+                for (c, field) in slice.iter().enumerate() {
+                    field_block(&mut cols[c], field, images, look, store);
+                }
+            });
+            i += run;
+        } else {
+            ui.add_space(4.0);
+            field_block(ui, &fields[i], images, look, store);
+            i += 1;
+        }
+    }
+}
+
+fn field_block(ui: &mut Ui, f: &mimicord::model::EmbedField, images: &mut Images, look: Look, store: &mimicord::store::Store) {
+    if !f.name.is_empty() {
+        crate::message_text::show_fragment(ui, &format!("**{}**", f.name), images, look, store);
+    }
+    if !f.value.is_empty() {
+        crate::message_text::show_fragment(ui, &f.value, images, look, store);
+    }
+}
+
+pub fn message_components(ui: &mut Ui, components: &[mimicord::model::MessageComponent], original: &str) {
+    for component in components {
+        match component.kind {
+            1 => {
+                ui.horizontal_wrapped(|ui| message_components(ui, &component.components, original));
+            }
+            2 => {
+                let palette = theme::p();
+                let label = if component.label.is_empty() { "Open action" } else { &component.label };
+                let direct = component.url.as_deref().filter(|url| component.style == 5 && web_link(url));
+                let available = !component.disabled && (component.style != 5 || direct.is_some());
+                let fill = match component.style {
+                    1 => palette.accent,
+                    3 => palette.green,
+                    4 => palette.red,
+                    _ => palette.selected,
+                };
+                let button = egui::Button::new(RichText::new(label).color(if matches!(component.style, 1 | 3 | 4) {
+                    palette.accent_ink()
+                } else {
+                    palette.strong
+                })).fill(fill);
+                let hint = match (available, direct) {
+                    (false, _) => "Unavailable",
+                    (true, Some(url)) => url,
+                    (true, None) => "Open this message in Discord to use the action",
+                };
+                if ui.add_enabled(available, button).on_hover_text(hint).clicked() {
+                    open(ui, direct.unwrap_or(original));
+                }
+            }
+            3 | 5..=8 => {
+                if ui.add_enabled(!component.disabled, egui::Button::new("Open menu in Discord")).clicked() {
+                    open(ui, original);
+                }
+            }
+            _ => {
+                message_components(ui, &component.components, original);
+                if let Some(accessory) = &component.accessory {
+                    message_components(ui, std::slice::from_ref(accessory.as_ref()), original);
+                }
+            }
+        }
+    }
+}
+
+fn web_link(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "https" | "http") && url.host_str().is_some()
+            && url.username().is_empty() && url.password().is_none()
+    })
 }
 
 pub fn sticker_image_url(id: &str, format_type: u8) -> Option<String> {

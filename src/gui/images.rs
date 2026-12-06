@@ -26,7 +26,7 @@ enum State {
     Queued,
     Ready {
         animated_uri: Option<String>,
-        playback_started: bool,
+        animation_plays: Option<bool>,
     },
     Failed,
 }
@@ -76,17 +76,64 @@ impl Images {
         self.media_used.insert(key.clone(), Instant::now());
         let uri = self.request(key, || url.to_owned())?;
         if animate
-            && let Some(State::Ready { animated_uri: Some(animated_uri), playback_started }) = self.state.get_mut(&uri)
+            && let Some(State::Ready { animated_uri: Some(animated_uri), animation_plays }) = self.state.get_mut(&uri)
         {
-            if !*playback_started {
-                *playback_started = true;
-                // The first paint loads frame durations. Schedule the next paint
-                // so egui can start using those durations on an idle window.
-                self.ctx.request_repaint_after(Duration::from_millis(16));
+            if animation_plays.is_none() {
+                // Initialize the format-specific decoder before selecting a frame.
+                // The normal first paint would decode it after frame selection,
+                // which leaves an idle window without timing information.
+                let image = egui::Image::from_uri(animated_uri.as_str());
+                if let Ok(egui::load::TexturePoll::Pending { .. }) =
+                    image.load_for_size(&self.ctx, egui::Vec2::splat(1.0))
+                {
+                    self.ctx.request_repaint_after(Duration::from_millis(16));
+                    return Some(animated_uri.clone());
+                }
+                let id = egui::Id::unique(animated_uri.as_str());
+                *animation_plays = Some(self.ctx.data_mut(|data| {
+                    let Some(durations) = data.get_temp::<egui::FrameDurations>(id) else {
+                        return false;
+                    };
+                    if durations.all().len() <= 1 {
+                        return false;
+                    }
+                    if durations.all().any(|delay| delay.as_millis() < 20) {
+                        // A zero delay otherwise makes egui skip every frame.
+                        let delays = durations.all().map(|delay| {
+                            if delay.as_millis() < 20 { Duration::from_millis(100) } else { *delay }
+                        }).collect();
+                        data.insert_temp(id, egui::FrameDurations::new(delays));
+                    }
+                    true
+                }));
             }
-            return Some(animated_uri.clone());
+            if *animation_plays == Some(true) {
+                return Some(animated_uri.clone());
+            }
         }
         Some(uri)
+    }
+
+    /// Copy the displayed image through the platform clipboard integration.
+    pub fn copy_image(&self, url: &str) -> bool {
+        let Ok(egui::load::BytesPoll::Ready { bytes, .. }) = self.ctx.try_load_bytes(&media_key(url)) else {
+            return false;
+        };
+        let Ok(image) = image::load_from_memory(&bytes) else {
+            return false;
+        };
+        let rgba = image.into_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        self.ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied(size, &rgba));
+        true
+    }
+
+    /// A candidate that has loaded as a still can be replaced with a playable rendition.
+    pub fn is_still(&self, url: &str) -> bool {
+        matches!(
+            self.state.get(&media_key(url)),
+            Some(State::Ready { animated_uri: None, .. } | State::Ready { animation_plays: Some(false), .. })
+        )
     }
 
     /// True once a download failed or returned something other than an image.
@@ -142,7 +189,7 @@ impl Images {
                         self.ctx.include_bytes(uri.clone(), bytes.clone());
                     }
                     self.ctx.include_bytes(key.clone(), bytes);
-                    State::Ready { animated_uri, playback_started: false }
+                    State::Ready { animated_uri, animation_plays: None }
                 }
                 _ => State::Failed,
             };
@@ -262,6 +309,11 @@ mod tests {
 
     #[tokio::test]
     async fn moving_gif_and_still_preview_share_one_download() {
+        check_gif_frames(100).await;
+        check_gif_frames(0).await;
+    }
+
+    async fn check_gif_frames(delay: u32) {
         let ctx = egui::Context::default();
         egui_extras::install_image_loaders(&ctx);
         let mut images = Images::new(ctx.clone(), Handle::current(), true);
@@ -272,7 +324,7 @@ mod tests {
             let mut encoder = GifEncoder::new(&mut bytes);
             for color in [Rgba([255, 0, 0, 255]), Rgba([0, 255, 0, 255])] {
                 encoder.encode_frame(Frame::from_parts(
-                    RgbaImage::from_pixel(1, 1, color), 0, 0, Delay::from_numer_denom_ms(100, 1),
+                    RgbaImage::from_pixel(1, 1, color), 0, 0, Delay::from_numer_denom_ms(delay, 1),
                 )).unwrap();
             }
         }
@@ -287,13 +339,26 @@ mod tests {
         assert!(animated.ends_with(".gif"));
         assert!(images.queue.is_empty());
         let image = egui::Image::from_uri(animated);
-        image.load_for_size(&ctx, egui::vec2(1.0, 1.0)).unwrap();
+        let egui::load::TexturePoll::Ready { texture: first_frame } =
+            image.load_for_size(&ctx, egui::vec2(120.0, 80.0)).unwrap()
+        else { panic!("Expected a decoded inline frame") };
         let mut first = ctx.end_pass();
         first.textures_delta.clear();
-        assert!(first.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_millis(16));
+        assert!(first.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_millis(100));
 
         ctx.begin_pass(egui::RawInput { time: Some(0.15), ..Default::default() });
-        assert!(image.source(&ctx).uri().unwrap().ends_with("#1"));
-        ctx.end_pass().textures_delta.clear();
+        let full = egui::Image::from_uri(images.media(url, true).unwrap())
+            .fit_to_exact_size(egui::vec2(800.0, 600.0));
+        assert!(full.source(&ctx).uri().unwrap().ends_with("#1"));
+        let egui::load::TexturePoll::Ready { texture: second_frame } =
+            full.load_for_size(&ctx, egui::vec2(800.0, 600.0)).unwrap()
+        else { panic!("Expected a decoded full-view frame") };
+        assert_ne!(first_frame.id, second_frame.id);
+        assert!(images.copy_image(url));
+        let mut frame = ctx.end_pass();
+        frame.textures_delta.clear();
+        assert!(frame.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyImage(image) if image.resolution() == [1, 1])
+        }));
     }
 }

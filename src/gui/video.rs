@@ -16,10 +16,10 @@ pub fn supports_preview(value: &str) -> bool {
     })
 }
 
-pub fn open(source: &str) -> Result<()> {
+pub fn open(source: &str, looped: bool) -> Result<()> {
     anyhow::ensure!(supports_preview(source), "Unsupported video address");
     std::process::Command::new(std::env::current_exe()?)
-        .args(["--video-player", source])
+        .args([if looped { "--gif-player" } else { "--video-player" }, source])
         .env_remove("DISCORD_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .spawn()
@@ -27,13 +27,14 @@ pub fn open(source: &str) -> Result<()> {
     Ok(())
 }
 
-fn html(source: &str) -> Result<String> {
+fn html(source: &str, looped: bool) -> Result<String> {
     anyhow::ensure!(supports_preview(source), "Unsupported video address");
     let source = source
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    let playback = if looped { "loop muted" } else { "" };
     Ok(format!(
         r#"<!doctype html>
 <meta charset="utf-8">
@@ -46,7 +47,7 @@ body {{ display: grid; place-items: center; }}
 video {{ width: 100%; height: 100%; }}
 p {{ position: absolute; text-align: center; padding: 16px; background: #222228; }}
 </style>
-<video controls autoplay playsinline preload="metadata" src="{source}" aria-label="Video player"></video>
+<video controls autoplay playsinline {playback} preload="metadata" src="{source}" aria-label="Video player"></video>
 <p id="error" hidden>Playback failed. The link may have expired or use an unsupported codec.</p>
 <script>
 document.querySelector('video').addEventListener('error', () => {{ document.querySelector('#error').hidden = false; }});
@@ -55,16 +56,16 @@ document.querySelector('video').addEventListener('error', () => {{ document.quer
 }
 
 #[cfg(windows)]
-pub fn run(source: &str) -> Result<()> {
-    crate::web_window::video(html(source)?)
+pub fn run(source: &str, looped: bool) -> Result<()> {
+    crate::web_window::video(html(source, looped)?)
 }
 
 #[cfg(target_os = "linux")]
-pub fn run(source: &str) -> Result<()> {
+pub fn run(source: &str, looped: bool) -> Result<()> {
     use gtk::prelude::*;
     use wry::WebViewBuilderExtUnix;
 
-    let html = html(source)?;
+    let html = html(source, looped)?;
     gtk::init().context("Could not initialize the video window")?;
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("Mimicord Video");
@@ -85,7 +86,7 @@ pub fn run(source: &str) -> Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn run(_: &str) -> Result<()> {
+pub fn run(_: &str, _: bool) -> Result<()> {
     anyhow::bail!("The Mimicord video player is available on Windows and Linux")
 }
 
@@ -104,7 +105,7 @@ mod tests {
         assert!(!supports_preview("file:///c:/users/private.mp4"));
         assert!(!supports_preview("https://example.test/watch?id=video.mp4"));
         assert!(
-            html("https://cdn.example.test/clip.mp4?sig=one&size=2")
+            html("https://cdn.example.test/clip.mp4?sig=one&size=2", false)
                 .unwrap()
                 .contains("sig=one&amp;size=2")
         );
