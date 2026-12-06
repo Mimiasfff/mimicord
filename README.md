@@ -78,7 +78,7 @@ updater, so **Settings → Updates** keeps working afterwards.
 
 To build it yourself, run `cargo build --locked --release --bins`, then compile
 `packaging/windows/setup.iss` with Inno Setup 6
-(`ISCC.exe /DAppVersion=0.1.6 packaging\windows\setup.iss`). The setup EXE is
+(`ISCC.exe /DAppVersion=0.1.7 packaging\windows\setup.iss`). The setup EXE is
 written to `dist/windows/setup`. Set `MIMICORD_BIN_DIR` if the `.exe` files
 aren't in `target\release`.
 

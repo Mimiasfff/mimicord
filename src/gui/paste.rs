@@ -34,7 +34,10 @@ fn parse_file_uris(text: &str) -> Option<Vec<PathBuf>> {
         let decoded = percent_decode(rest)?;
         // Windows URIs look like file:///C:/dir/file.png.
         #[cfg(windows)]
-        let decoded = decoded.strip_prefix('/').map(str::to_owned).unwrap_or(decoded);
+        let decoded = match decoded.as_bytes() {
+            [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => decoded[1..].to_owned(),
+            _ => decoded,
+        };
         paths.push(PathBuf::from(decoded));
     }
     (!paths.is_empty()).then_some(paths)
@@ -71,6 +74,15 @@ mod tests {
         let gnome = "x-special/nautilus-clipboard\ncopy\nfile:///tmp/%C3%A9t%C3%A9.png";
         assert_eq!(parse_file_uris(gnome), Some(vec![PathBuf::from("/tmp/été.png")]));
         assert_eq!(parse_file_uris("file://localhost/tmp/x"), Some(vec![PathBuf::from("/tmp/x")]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_uris_keep_their_absolute_paths() {
+        assert_eq!(
+            parse_file_uris("file:///C:/Users/Test/a%20b.png"),
+            Some(vec![PathBuf::from("C:/Users/Test/a b.png")]),
+        );
     }
 
     #[test]
