@@ -21,7 +21,8 @@ const QUERY: &str = "/?v=10&encoding=json";
 
 // Bot intents: GUILDS, GUILD_MESSAGES, GUILD_MESSAGE_REACTIONS, GUILD_MESSAGE_TYPING,
 // DIRECT_MESSAGES, DIRECT_MESSAGE_REACTIONS, DIRECT_MESSAGE_TYPING, MESSAGE_CONTENT
-const BOT_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15);
+const BOT_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15)
+    | (1 << 24) | (1 << 25); // Guild and direct-message poll votes.
 
 #[derive(Deserialize)]
 struct Payload {

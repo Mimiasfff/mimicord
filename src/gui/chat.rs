@@ -79,6 +79,8 @@ pub struct Chat {
     jump_to_message: Option<(String, bool)>,
     component_menu: Option<ComponentMenu>,
     account_controls: AccountControls,
+    my_boosts: crate::boost_ui::MyBoosts,
+    server_manager: crate::server_manager::ServerManager,
     drafts: HashMap<String, ChannelDraft>,
     new_folder: Option<(String, String)>,
     friends_open: bool,
@@ -157,6 +159,7 @@ enum RowAction {
     Reply { message_id: String, author: String },
     Edit { message_id: String, content: String },
     Delete { message_id: String },
+    Moderate { guild: String, target: crate::server_manager::Target },
     OpenEmoji { message_id: String, anchor: Rect },
     StartEdit { message_id: String, content: String },
 }
@@ -199,6 +202,8 @@ impl Chat {
             jump_to_message: None,
             component_menu: None,
             account_controls: AccountControls::default(),
+            my_boosts: crate::boost_ui::MyBoosts::default(),
+            server_manager: crate::server_manager::ServerManager::default(),
             drafts: HashMap::new(),
             new_folder: None,
             friends_open: false,
@@ -433,10 +438,10 @@ impl Chat {
                 self.replying = None;
             }
         }
-        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() {
+        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() {
             self.handle_shortcuts(ui, settings);
         }
-        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.settings_open && !self.switcher_open && !self.friends_open
+        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && !self.settings_open && !self.switcher_open && !self.friends_open
             && self.new_folder.is_none() && self.lightbox.is_none()
         {
             let direction = ui.input(|i| {
@@ -451,6 +456,10 @@ impl Chat {
             if let Some(forward) = direction {
                 self.navigate_history(forward);
             }
+        }
+
+        if let Some(guild) = self.guild.as_deref().filter(|id| *id != DM_ID) {
+            self.server_manager.ensure_access(ui.ctx(), &self.client, guild);
         }
 
         let sidebar_limit = (ui.available_width() * 0.38).clamp(180.0, 380.0);
@@ -516,10 +525,9 @@ impl Chat {
                 )
                 .show(ui.ctx(), |ui| {
                     let sheen = ui.painter().add(Shape::Noop);
-                    let logout = settings_ui(ui, settings, &account, max_h);
+                    let logout = settings_ui(ui, settings, &account, max_h, &self.client, &mut self.my_boosts);
                     ui.add_space(16.0);
-                    let done = ui
-                        .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let done = crate::settings::action_row(ui, |ui| {
                             let done = egui::Button::new(RichText::new("Done").family(semibold()).color(p.accent_ink()))
                                 .fill(p.accent)
                                 .corner_radius(10)
@@ -575,6 +583,7 @@ impl Chat {
         self.show_component_menu(ui);
         self.show_bot_form(ui);
         self.account_controls.show(ui.ctx(), &mut self.client);
+        self.server_manager.show(ui.ctx(), &mut self.client, images);
 
         // A clicked image opens the in-app lightbox.
         if let Some(url) = crate::media::take_lightbox(ui.ctx()) {
@@ -895,7 +904,7 @@ impl Chat {
                         messages.iter().rev().find(|message| message.author.id == me && !message.content.is_empty())
                     })
                 {
-                    self.apply_row_action(RowAction::StartEdit { message_id: last.id.clone(), content: last.content.clone() });
+                    self.apply_row_action(ui.ctx(), RowAction::StartEdit { message_id: last.id.clone(), content: last.content.clone() });
                 }
             }
             KeyAction::Switcher => self.open_switcher(),
@@ -1079,6 +1088,7 @@ impl Chat {
         rows.sort_by_key(|row| positions.get(row.id.as_str()).copied().unwrap_or(usize::MAX));
         let rail_left = ui.max_rect().left();
         let mut select_server = None;
+        let mut server_settings = None;
         let mut mark_server_read = None;
         let mut move_server = None;
         let mut toggle_folder = None;
@@ -1119,6 +1129,10 @@ impl Chat {
                     ui.close();
                 }
                 if !is_home {
+                    if ui.button("Server settings").clicked() {
+                        server_settings = Some(row.id.clone());
+                        ui.close();
+                    }
                     ui.menu_button("Notification sound", |ui| {
                         sound::rule_menu(ui, &mut sounds, Source::Server(row.id.clone()).key(), &row.name);
                     });
@@ -1200,6 +1214,9 @@ impl Chat {
                 });
             });
 
+        if let Some(guild) = server_settings {
+            self.server_manager.open(ui.ctx(), &self.client, guild);
+        }
         if mark_everything {
             self.mark_all_read();
         }
@@ -1280,6 +1297,7 @@ impl Chat {
         };
         let is_dm = g.id == DM_ID;
         let title = g.name.clone();
+        let boosts = (g.boosts.show_in_header == Some(true)).then(|| g.boosts.summary());
         let guild_id = g.id.clone();
         let custom_emoji = store.guild_emojis.get(&guild_id).cloned().unwrap_or_default();
         let look = Look { images: settings.load_images, animate: settings.animate_gifs };
@@ -1322,7 +1340,19 @@ impl Chat {
         let shortcut = keybinds::shortcut_label(&settings.keybinds, KeyAction::Switcher);
         Frame::new().inner_margin(Margin { left: 12, right: 12, top: 14, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(Label::new(RichText::new(title).family(semibold()).size(17.0).color(p.strong)).truncate());
+            ui.horizontal(|ui| {
+                if !is_dm && ui.small_button("⚙").on_hover_text("Server settings").clicked() {
+                    self.server_manager.open(ui.ctx(), &self.client, guild_id.clone());
+                }
+                ui.add(Label::new(RichText::new(title).family(semibold()).size(17.0).color(p.strong)).truncate());
+            });
+            if let Some(boosts) = &boosts {
+                if ui.button(RichText::new(format!("◆  {boosts}")).small().color(p.accent_text()))
+                    .on_hover_text("View server boosts and perks").clicked()
+                {
+                    self.server_manager.open_boosts(ui.ctx(), &self.client, guild_id.clone());
+                }
+            }
             ui.add_space(8.0);
             if switcher_button(ui, shortcut.as_deref()).clicked() {
                 self.open_switcher();
@@ -1610,6 +1640,8 @@ impl Chat {
         let p = theme::p();
         let store = &self.client.store;
         let Some(list) = &store.member_list else { return };
+        let mut moderate = None;
+        let guild = self.guild.as_deref().unwrap_or(DM_ID);
         Frame::new().inner_margin(Margin::symmetric(16, 13)).show(ui, |ui| {
             ui.label(RichText::new("Members").family(semibold()).size(15.0).color(p.strong));
         });
@@ -1650,6 +1682,9 @@ impl Chat {
                         }
                         crate::profile::show(&resp, images, id, name, None, hash.as_deref(), store);
                         resp.context_menu(|ui| {
+                            if let Some(target) = self.server_manager.member_menu(ui, guild, id, name, store.my_id()) {
+                                moderate = Some((guild.to_owned(), target));
+                            }
                             ui.menu_button("Notification sound", |ui| {
                                 sound::rule_menu(ui, &mut settings.sounds, Source::User(id.clone()).key(), name);
                             });
@@ -1695,6 +1730,9 @@ impl Chat {
             }
             ui.add_space(12.0);
         });
+        if let Some((guild, target)) = moderate {
+            self.server_manager.confirm(ui.ctx(), &self.client, guild, target);
+        }
     }
 
     // ------------------------------------------------------------- main area
@@ -1790,7 +1828,7 @@ impl Chat {
         let p = theme::p();
         let id = egui::Id::unique("mimicord-composer");
         // Enter sends, Shift+Enter makes a new line.
-        let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && ui.memory(|m| m.has_focus(id));
+        let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && ui.memory(|m| m.has_focus(id));
         if focused && !self.settings_open && self.lightbox.is_none() {
             self.take_pasted_files(ui.ctx());
         }
@@ -2255,6 +2293,18 @@ impl Chat {
         let loading = self.client.loading.contains(cid);
         let exhausted = store.exhausted.contains(cid);
         let me = store.my_id();
+        let guild_id = self.guild.as_deref().unwrap_or(DM_ID);
+        let channel = store.guilds.iter().find(|guild| guild.id == guild_id)
+            .and_then(|guild| {
+                let channel = guild.component_channels().find(|channel| channel.id == cid)?;
+                if matches!(channel.kind, 10..=12) {
+                    let parent = channel.parent_id.as_deref()?;
+                    guild.component_channels().find(|channel| channel.id == parent)
+                } else {
+                    Some(channel)
+                }
+            });
+        let can_delete = self.server_manager.can_offer_delete(guild_id, channel);
         let has_msgs = store.messages.contains_key(cid);
         let scroll_to_bottom = self.scroll_to_bottom && self.jump_to_message.is_none();
         let jump_message = self.jump_to_message.as_ref().map(|(message, _)| message.as_str());
@@ -2352,7 +2402,7 @@ impl Chat {
                             if let Some((_, draft)) = self.editing.as_mut() {
                                 let save = Frame::new().fill(p.input).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                                     let id = ui.make_persistent_id(("edit_message", &m.id));
-                                    let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && ui.memory(|memory| memory.has_focus(id));
+                                    let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && ui.memory(|memory| memory.has_focus(id));
                                     let save = consume_plain_enter(ui, focused);
                                     let edit = ui.add(
                                         TextEdit::multiline(draft)
@@ -2405,7 +2455,7 @@ impl Chat {
                                     m.author.avatar.as_deref(), store,
                                 );
                                 if let Some(identity) = store.server_identity(&m.author.id) {
-                                    server_tag(ui, images, identity);
+                                    server_tag(ui, images, store, identity);
                                 }
                                 if settings.show_timestamps {
                                     let when = local.map(|t| friendly_time(t, today)).unwrap_or_default();
@@ -2453,20 +2503,22 @@ impl Chat {
                         ui.ctx().copy_text(message_link(store, m));
                         ui.close();
                     }
-                    if !m.components.is_empty() && ui.button("Open message in Discord").clicked() {
+                    if (!m.components.is_empty() || m.poll.is_some()) && ui.button("Open message in Discord").clicked() {
                         media::open(ui, &message_link(store, m));
                         ui.close();
                     }
-                    if mine {
-                        ui.separator();
-                        if ui.button("✏  Edit message").clicked() {
-                            row_action = Some(RowAction::StartEdit { message_id: m.id.clone(), content: m.content.clone() });
-                            ui.close();
-                        }
-                        if ui.button(RichText::new("🗑  Delete message").color(p.red)).clicked() {
-                            row_action = Some(RowAction::Delete { message_id: m.id.clone() });
-                            ui.close();
-                        }
+                    let guild = m.guild_id.as_deref().unwrap_or(guild_id);
+                    if mine || can_delete { ui.separator(); }
+                    if mine && ui.button("✏  Edit message").clicked() {
+                        row_action = Some(RowAction::StartEdit { message_id: m.id.clone(), content: m.content.clone() });
+                        ui.close();
+                    }
+                    if (mine || can_delete) && ui.button(RichText::new("🗑  Delete message").color(p.red)).clicked() {
+                        row_action = Some(RowAction::Delete { message_id: m.id.clone() });
+                        ui.close();
+                    }
+                    if let Some(target) = self.server_manager.member_menu(ui, guild, &m.author.id, m.author.display(), me) {
+                        row_action = Some(RowAction::Moderate { guild: guild.to_owned(), target });
                     }
                 });
                 let over_toolbar = previous_hover.as_deref() == Some(m.id.as_str())
@@ -2534,11 +2586,11 @@ impl Chat {
             self.client.fetch_older();
         }
         if let Some(act) = row_action {
-            self.apply_row_action(act);
+            self.apply_row_action(ui.ctx(), act);
         }
     }
 
-    fn apply_row_action(&mut self, act: RowAction) {
+    fn apply_row_action(&mut self, ctx: &egui::Context, act: RowAction) {
         let Some(cid) = self.client.open.clone() else { return };
         match act {
             RowAction::React { message_id, emoji, add } => self.client.react(cid, message_id, emoji, add),
@@ -2561,7 +2613,17 @@ impl Chat {
                     self.client.edit(message_id, trimmed.to_string());
                 }
             }
-            RowAction::Delete { message_id } => self.client.delete(cid, message_id),
+            RowAction::Delete { message_id } => {
+                if let Some(message) = self.client.store.messages.get(&cid).and_then(|messages| messages.iter().find(|message| message.id == message_id)) {
+                    let author = message.author.display().to_owned();
+                    let own = self.client.store.my_id() == Some(message.author.id.as_str());
+                    let guild = message.guild_id.as_deref().or(self.guild.as_deref()).unwrap_or(DM_ID).to_owned();
+                    self.server_manager.confirm(ctx, &self.client, guild, crate::server_manager::Target::Message { channel: cid, id: message_id, author, own });
+                }
+            }
+            RowAction::Moderate { guild, target } => {
+                self.server_manager.confirm(ctx, &self.client, guild, target);
+            }
             RowAction::OpenEmoji { message_id, anchor } => {
                 self.emoji_for = Some(message_id);
                 self.emoji_anchor = anchor;
@@ -2980,6 +3042,9 @@ fn extras(ui: &mut Ui, m: &Message, images: &mut Images, look: Look, store: &Sto
         ui.add_space(4.0);
         media::attachment(ui, images, look, a);
     }
+    if let Some(poll) = &m.poll {
+        crate::poll::show(ui, poll, images, look);
+    }
     for e in &m.embeds {
         ui.add_space(4.0);
         media::embed(ui, images, look, e, store);
@@ -3022,7 +3087,7 @@ fn compact_message(
                     m.author.avatar.as_deref(), store,
                 );
                 if let Some(identity) = store.server_identity(&m.author.id) {
-                    server_tag(ui, images, identity);
+                    server_tag(ui, images, store, identity);
                 }
                 message_text(ui, m, text, images, look, store);
             });
@@ -3680,6 +3745,25 @@ mod interaction_tests {
         fixture.chat.open_channel("202");
         fixture.click(mouse, PointerButton::Extra2);
         assert_eq!(fixture.chat.client.open.as_deref(), Some("202"));
+    }
+
+    #[test]
+    fn a_poll_without_message_text_renders_its_question_and_answers() {
+        let mut fixture = Fixture::new();
+        fixture.chat.client.store.insert_message(serde_json::from_value(json!({
+            "id":"500", "channel_id":"200", "author":{"id":"600","username":"Friend"},
+            "poll":{
+                "question":{"text":"Which board game?"},
+                "answers":[{"answer_id":1,"poll_media":{"text":"Chess"}}],
+                "results":{"is_finalized":true,"answer_counts":[{"id":1,"count":4}]}
+            }
+        })).unwrap());
+        fixture.draw(vec![]);
+        let output = fixture.draw(vec![]);
+        assert!(!labels(&output, "Which board game?").is_empty());
+        assert!(!labels(&output, "Chess").is_empty());
+        assert!(!labels(&output, "4 votes").is_empty());
+        assert!(!labels(&output, "Poll closed").is_empty());
     }
 
     #[test]

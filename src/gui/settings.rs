@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::{self, LOGO_URI, ThemeName, semibold};
@@ -30,6 +30,9 @@ pub struct ServerFolder {
 pub struct Settings {
     pub theme: ThemeName,
     pub accent: [u8; 3],
+    // Keep a theme older builds can read when the tester shares their settings.
+    pub(crate) campfire_enabled: bool,
+    pub(crate) campfire_accent: [u8; 3],
     pub ui_scale: f32,
     pub font_size: f32,
     pub layout: MessageLayout,
@@ -61,6 +64,8 @@ impl Default for Settings {
         Self {
             theme: ThemeName::Dark,
             accent: PINK,
+            campfire_enabled: false,
+            campfire_accent: theme::CAMPFIRE_ACCENT,
             ui_scale: 1.0,
             font_size: 15.0,
             layout: MessageLayout::Cozy,
@@ -84,7 +89,7 @@ impl Default for Settings {
     }
 }
 
-const ACCENTS: [[u8; 3]; 8] = [
+const ACCENTS: [[u8; 3]; 9] = [
     PINK,
     [88, 101, 242],
     [35, 165, 90],
@@ -93,6 +98,7 @@ const ACCENTS: [[u8; 3]; 8] = [
     [0, 168, 252],
     [155, 89, 182],
     [230, 126, 34],
+    theme::CAMPFIRE_ACCENT,
 ];
 
 #[cfg(windows)]
@@ -178,29 +184,105 @@ impl Settings {
     }
 
     /// Applies colors, fonts and scale to the whole app.
+    fn active_theme(&self) -> ThemeName {
+        if self.campfire_enabled { ThemeName::Campfire } else { self.theme }
+    }
+
+    fn select_theme(&mut self, theme: ThemeName) {
+        self.campfire_enabled = theme == ThemeName::Campfire;
+        if !self.campfire_enabled {
+            self.theme = theme;
+        }
+    }
+
+    fn accent_for(&self, theme: ThemeName) -> [u8; 3] {
+        if theme == ThemeName::Campfire { self.campfire_accent } else { self.accent }
+    }
+
     pub fn apply(&self, ctx: &egui::Context) {
-        theme::apply(ctx, self.theme, self.accent, self.font_size);
+        let active = self.active_theme();
+        theme::apply(ctx, active, self.accent_for(active), self.font_size);
         ctx.set_zoom_factor(self.ui_scale);
     }
 }
 
 /// A titled, rounded card section.
-fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    let p = theme::p();
-    ui.add_space(22.0);
-    ui.label(RichText::new(title).size(15.0).family(semibold()).color(p.strong));
+fn settings_section(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
-    let tint = theme::mix(p.bg, p.strong, if p.light { 0.0 } else { 0.05 });
-    let fill = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), if p.light { 174 } else { 158 });
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, p.glass_border()))
-        .corner_radius(12)
-        .inner_margin(Margin::symmetric(18, 16))
+    ui.label(RichText::new(title).size(15.0).family(semibold()).color(theme::p().strong));
+}
+
+fn toggle_row(ui: &mut Ui, label: &str, detail: &str, value: &mut bool, enabled: bool) {
+    setting_row(ui, label, detail, |ui| {
+        ui.add_enabled(enabled, egui::Checkbox::new(value, if *value { "On" } else { "Off" }))
+            .on_hover_text(label);
+    });
+}
+
+fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    reveal_search_match(ui, title);
+    settings_section(ui, title);
+    row_surface(ui, add);
+}
+
+/// Right-aligns actions while reserving only a single control row’s height.
+pub(super) fn action_row<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        content,
+    )
+}
+
+pub(super) fn row_surface(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let p = theme::p();
+    egui::Frame::new()
+        .fill(theme::mix(p.sidebar, p.input, 0.62))
+        .stroke(egui::Stroke::new(1.0, p.border()))
+        .corner_radius(9)
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add(ui);
+            content(ui);
         });
+}
+
+pub(super) fn setting_row(ui: &mut Ui, label: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
+    reveal_search_match(ui, label);
+    row_surface(ui, |ui| {
+        let width = ui.available_width();
+        let p = theme::p();
+        let labels = |ui: &mut Ui| {
+            ui.label(
+                RichText::new(label)
+                    .family(theme::semibold())
+                    .color(p.strong),
+            );
+            ui.label(RichText::new(detail).small().color(p.muted));
+        };
+        if width >= 420.0 {
+            let label_width = (width * 0.44).min(240.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(label_width, 32.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(label_width);
+                        labels(ui);
+                    },
+                );
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    control(ui);
+                });
+            });
+        } else {
+            labels(ui);
+            ui.add_space(4.0);
+            control(ui);
+        }
+    });
 }
 
 /// Help text under a setting: readable, but quieter than the setting itself.
@@ -283,10 +365,10 @@ fn swatch(ui: &mut Ui, color: Color32, selected: bool) -> bool {
 }
 
 /// A small preview tile for a theme. Returns true when clicked.
-fn theme_tile(ui: &mut Ui, t: ThemeName, selected: bool, accent: Color32) -> bool {
+fn theme_tile(ui: &mut Ui, t: ThemeName, selected: bool, accent: Color32, width: f32) -> bool {
     let p = theme::p();
     let tp = t.palette();
-    let (rect, resp) = ui.allocate_exact_size(vec2(86.0, 64.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
     let painter = ui.painter();
     let r = CornerRadius::same(10);
@@ -328,18 +410,131 @@ enum SettingsPage {
     Chat,
     Shortcuts,
     Updates,
+    Boosts,
     Account,
 }
 
+
+impl SettingsPage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Chat => "Chat",
+            Self::Shortcuts => "Shortcuts",
+            Self::Updates => "Updates",
+            Self::Boosts => "My Boosts",
+            Self::Account => "Account",
+        }
+    }
+}
+
+const SETTINGS_INDEX: &[(SettingsPage, &str, &str)] = &[
+    (SettingsPage::Appearance, "Theme", "dark light colors campfire forest ocean midnight"),
+    (SettingsPage::Appearance, "Accent color", "buttons highlight palette"),
+    (SettingsPage::Appearance, "Zoom", "scale UI size"),
+    (SettingsPage::Appearance, "Text size", "font typography"),
+    (SettingsPage::Chat, "Messages", "cozy compact density layout"),
+    (SettingsPage::Chat, "Avatars", "profile pictures round square"),
+    (SettingsPage::Chat, "Message timestamps", "time date"),
+    (SettingsPage::Chat, "Remember last channel", "reopen switch servers history"),
+    (SettingsPage::Chat, "Load images", "pictures emoji stickers icons embeds photos"),
+    (SettingsPage::Chat, "Play GIFs automatically", "autoplay animation"),
+    (SettingsPage::Chat, "Server member list", "sidebar members users"),
+    (SettingsPage::Chat, "Desktop notifications", "mentions pings dm"),
+    (SettingsPage::Chat, "Close to tray", "background minimize window"),
+    (SettingsPage::Chat, "Share game and Spotify activity", "presence music playing status rich presence"),
+    (SettingsPage::Chat, "Notification sound", "volume audio alert ping"),
+    (SettingsPage::Chat, "Your sounds", "import audio file sound library"),
+    (SettingsPage::Chat, "Per server and person", "rules mute notifications cooldown"),
+    (SettingsPage::Shortcuts, "Keyboard shortcuts", "keybind keybinds hotkeys bind mouse navigation"),
+    (SettingsPage::Updates, "Version", "updates download release install version"),
+    (SettingsPage::Updates, "Private repo access", "github update token private"),
+    (SettingsPage::Boosts, "My Boosts", "nitro apply transfer subscription perk server boost slots"),
+    (SettingsPage::Account, "Signed in as", "username profile account log out logout sign out"),
+    (SettingsPage::Account, "Stay signed in", "remember account login token password"),
+];
+
+pub(super) fn search_matches(query: &str, terms: &str) -> bool {
+    let terms = terms.to_lowercase();
+    query.split_whitespace().all(|word| terms.contains(&word.to_lowercase()))
+}
+
+fn settings_search(ui: &mut Ui, page: &mut SettingsPage, page_id: egui::Id, max_h: f32) -> bool {
+    let id = page_id.with("search");
+    let mut query = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
+    let response = ui.add(egui::TextEdit::singleline(&mut query)
+        .id(id)
+        .hint_text("Search settings")
+        .char_limit(80)
+        .desired_width(f32::INFINITY));
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        response.request_focus();
+    }
+    let enter = (response.has_focus() || response.lost_focus())
+        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let mut selected = None;
+    let showing_results = !query.trim().is_empty();
+    if showing_results {
+        let mut any = false;
+        egui::ScrollArea::vertical().max_height((max_h - 125.0).max(100.0)).show(ui, |ui| {
+            for &(result, label, aliases) in SETTINGS_INDEX {
+                if !search_matches(&query, &format!("{label} {} {aliases}", result.label())) {
+                    continue;
+                }
+                let first = !any;
+                any = true;
+                let text = if label == result.label() { label.to_owned() } else { format!("{label}  ·  {}", result.label()) };
+                if ui.add_sized([ui.available_width(), 32.0], egui::Button::new(text)).clicked() || (enter && first) {
+                    selected = Some((result, label));
+                }
+            }
+            if !any { ui.label(RichText::new("No matching settings.").color(theme::p().muted)); }
+        });
+        if ui.small_button("Clear search").clicked() { query.clear(); }
+    }
+    if let Some((result, label)) = selected {
+        *page = result;
+        query.clear();
+        jump_to_setting(ui, label);
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|data| data.insert_temp(id, query));
+    showing_results
+}
+
+pub(super) fn jump_to_setting(ui: &mut Ui, label: &'static str) {
+    ui.data_mut(|data| data.insert_temp(egui::Id::NULL.with("settings_jump"), label));
+}
+
+fn reveal_search_match(ui: &mut Ui, label: &str) {
+    let id = egui::Id::NULL.with("settings_jump");
+    let matching = ui.data_mut(|data| {
+        if data.get_temp::<&'static str>(id) == Some(label) {
+            data.remove::<&'static str>(id);
+            true
+        } else {
+            false
+        }
+    });
+    if matching {
+        let top = ui.next_widget_position();
+        ui.scroll_to_rect(egui::Rect::from_min_size(top, vec2(1.0, 28.0)), Some(egui::Align::Center));
+    }
+}
+
+
 /// Draws the settings panel and returns whether the user pressed Log out.
-pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> bool {
+pub fn settings_ui(
+    ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32,
+    client: &mimicord::client::Client, boosts: &mut crate::boost_ui::MyBoosts,
+) -> bool {
     let mut logout = false;
     let p = theme::p();
-    let accent = Color32::from_rgb(s.accent[0], s.accent[1], s.accent[2]);
+
     let page_id = ui.make_persistent_id("settings_page");
     let mut page = ui.data(|data| data.get_temp::<SettingsPage>(page_id)).unwrap_or_default();
     settings_style(ui);
-    ui.set_width((ui.ctx().content_rect().width() - 56.0).clamp(260.0, 508.0));
+    ui.set_width((ui.ctx().content_rect().width() - 56.0).clamp(240.0, 600.0));
     let width = ui.available_width();
     ui.horizontal(|ui| {
         ui.add(egui::Image::from_uri(LOGO_URI).fit_to_exact_size(vec2(40.0, 40.0)).corner_radius(10));
@@ -350,7 +545,12 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
             ui.label(RichText::new(format!("Mimicord {}", env!("CARGO_PKG_VERSION"))).small().color(p.faint));
         });
     });
-    ui.add_space(16.0);
+    ui.add_space(8.0);
+    if settings_search(ui, &mut page, page_id, max_h) {
+        ui.data_mut(|data| data.insert_temp(page_id, page));
+        return false;
+    }
+    ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (value, label) in [
@@ -358,6 +558,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
             (SettingsPage::Chat, "Chat"),
             (SettingsPage::Shortcuts, "Shortcuts"),
             (SettingsPage::Updates, "Updates"),
+            (SettingsPage::Boosts, "My Boosts"),
             (SettingsPage::Account, "Account"),
         ] {
             let active = page == value;
@@ -378,53 +579,51 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
     egui::ScrollArea::vertical()
         .id_salt(page)
         .max_height(content_height)
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.set_min_width(width - 12.0);
             match page {
                 SettingsPage::Appearance => {
                     card(ui, "Theme", |ui| {
+                        let width = ui.available_width();
+                        let columns = if width >= 460.0 { 6.0 } else if width >= 270.0 { 3.0 } else { 2.0 };
+                        let tile_width = ((width + 8.0) / columns - 8.0).floor();
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                             for t in ThemeName::ALL {
-                                if theme_tile(ui, t, s.theme == t, accent) {
-                                    s.theme = t;
+                                let [r, g, b] = s.accent_for(t);
+                                if theme_tile(ui, t, s.active_theme() == t, Color32::from_rgb(r, g, b), tile_width) {
+                                    s.select_theme(t);
                                 }
                             }
                         });
                     });
 
-                    card(ui, "Accent color", |ui| {
-                        ui.horizontal(|ui| {
+
+                    setting_row(ui, "Accent color", "Used for buttons and selections.", |ui| {
+                        let accent = if s.campfire_enabled { &mut s.campfire_accent } else { &mut s.accent };
+                        ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for a in ACCENTS {
-                                if swatch(ui, Color32::from_rgb(a[0], a[1], a[2]), s.accent == a) {
-                                    s.accent = a;
+                                if swatch(ui, Color32::from_rgb(a[0], a[1], a[2]), *accent == a) {
+                                    *accent = a;
                                 }
                             }
-                            ui.add_space(10.0);
-                            ui.color_edit_button_srgb(&mut s.accent).on_hover_text("Pick any color");
+                            ui.color_edit_button_srgb(accent).on_hover_text("Pick any color");
                         });
                     });
-
-                    card(ui, "Scale and text", |ui| {
-                        egui::Grid::new("size_grid").num_columns(2).spacing([24.0, 14.0]).show(ui, |ui| {
-                            ui.label("Zoom");
-                            ui.add(
-                                egui::Slider::new(&mut s.ui_scale, 0.75..=1.5)
-                                    .step_by(0.05)
-                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                            );
-                            ui.end_row();
-                            ui.label("Text size");
-                            ui.add(egui::Slider::new(&mut s.font_size, 12.0..=20.0).step_by(1.0).suffix(" pt"));
-                            ui.end_row();
-                        });
+                    setting_row(ui, "Zoom", "Scales the entire interface.", |ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(85.0, 220.0);
+                        ui.add(egui::Slider::new(&mut s.ui_scale, 0.75..=1.5)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
                     });
-                    ui.add_space(22.0);
-                    ui.horizontal(|ui| {
+                    setting_row(ui, "Text size", "Changes the default text size.", |ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(85.0, 220.0);
+                        ui.add(egui::Slider::new(&mut s.font_size, 12.0..=20.0).step_by(1.0).suffix(" pt"));
+                    });
+                    action_row(ui, |ui| {
                         if ui.button("Reset appearance to defaults").clicked() {
-                            // Keep the account/login-related flags; only reset appearance.
                             let (nt, tray, save) = (s.notifications, s.close_to_tray, s.save_token);
                             let folders = std::mem::take(&mut s.server_folders);
                             let ungrouped = std::mem::take(&mut s.locally_ungrouped_servers);
@@ -442,47 +641,32 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                     });
                 }
                 SettingsPage::Chat => {
-                    card(ui, "Chat layout", |ui| {
-                        egui::Grid::new("layout_grid").num_columns(2).spacing([24.0, 14.0]).show(ui, |ui| {
-                            ui.label("Messages");
-                            ui.horizontal(|ui| {
-                                choice(ui, &mut s.layout, MessageLayout::Cozy, "Cozy").on_hover_text("Avatars and grouped messages");
-                                choice(ui, &mut s.layout, MessageLayout::Compact, "Compact")
-                                    .on_hover_text("One line per message, fits more");
-                            });
-                            ui.end_row();
-                            ui.label("Avatars");
-                            ui.horizontal(|ui| {
-                                choice(ui, &mut s.round_avatars, true, "Round");
-                                choice(ui, &mut s.round_avatars, false, "Square");
-                            });
-                            ui.end_row();
+
+                    settings_section(ui, "Chat layout");
+                    setting_row(ui, "Messages", "Choose how much space each message uses.", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            choice(ui, &mut s.layout, MessageLayout::Cozy, "Cozy").on_hover_text("Avatars and grouped messages");
+                            choice(ui, &mut s.layout, MessageLayout::Compact, "Compact").on_hover_text("Fits more messages");
                         });
-                        ui.add_space(8.0);
-                        ui.checkbox(&mut s.show_timestamps, "Show timestamps");
-                        ui.checkbox(&mut s.remember_last_channel, "Reopen the last channel when switching servers")
-                            .on_hover_text("Remembers channels for the current session");
                     });
+                    setting_row(ui, "Avatars", "Choose the shape of profile pictures.", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            choice(ui, &mut s.round_avatars, true, "Round");
+                            choice(ui, &mut s.round_avatars, false, "Square");
+                        });
+                    });
+                    toggle_row(ui, "Message timestamps", "Show when messages were sent.", &mut s.show_timestamps, true);
+                    toggle_row(ui, "Remember last channel", "Resume where you left off when switching servers during this session.", &mut s.remember_last_channel, true);
 
-                    card(ui, "Media and members", |ui| {
-                        ui.checkbox(&mut s.load_images, "Load images (pictures, icons, embeds, GIFs)");
-                        ui.add_enabled(s.load_images, egui::Checkbox::new(&mut s.animate_gifs, "Play GIFs automatically"));
-                        ui.checkbox(&mut s.show_members, "Show member list in servers");
-                        hint(ui, "Turning images or GIFs off uses less memory, CPU and bandwidth.");
-                    });
+                    settings_section(ui, "Media and members");
+                    toggle_row(ui, "Load images", "Display pictures, icons, embeds, and GIF previews.", &mut s.load_images, true);
+                    toggle_row(ui, "Play GIFs automatically", "Turn this off to save bandwidth.", &mut s.animate_gifs, s.load_images);
+                    toggle_row(ui, "Server member list", "Show members beside the chat.", &mut s.show_members, true);
 
-                    card(ui, "Notifications", |ui| {
-                        ui.checkbox(&mut s.notifications, "Desktop notifications for DMs and mentions");
-                        ui.checkbox(&mut s.close_to_tray, "Closing the window keeps Mimicord running in the tray");
-                    });
-
-                    card(ui, "Activity status", |ui| {
-                        ui.checkbox(&mut s.share_activity, "Share my game & Spotify activity to Discord");
-                        hint(
-                            ui,
-                            "Shows what you're playing (and what Spotify is playing) to others, like Discord's own game detection. Windows only; user accounts only.",
-                        );
-                    });
+                    settings_section(ui, "Notifications and activity");
+                    toggle_row(ui, "Desktop notifications", "Notify me about DMs and mentions.", &mut s.notifications, true);
+                    toggle_row(ui, "Close to tray", "Keep Mimicord running when the window closes.", &mut s.close_to_tray, true);
+                    toggle_row(ui, "Share game and Spotify activity", "Show what you’re playing to others on Discord. Windows user accounts only.", &mut s.share_activity, true);
 
                     let sounds = crate::sound::list();
                     card(ui, "Notification sound", |ui| crate::sound::settings_ui(ui, &mut s.sounds, &sounds));
@@ -505,18 +689,19 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                         ui.data_mut(|d| d.insert_temp(id, draft));
                     });
                 }
+                SettingsPage::Boosts => {
+                    reveal_search_match(ui, "My Boosts");
+                    boosts.show(ui, client);
+                }
                 SettingsPage::Account => {
-                    card(ui, "Signed in as", |ui| {
+                    reveal_search_match(ui, "Signed in as");
+                    row_surface(ui, |ui| {
+                        ui.label(RichText::new("Signed in as").small().color(p.muted));
                         ui.label(RichText::new(account).size(16.0).family(semibold()).color(p.strong));
-                        ui.add_enabled(
-                            crate::token::available(),
-                            egui::Checkbox::new(&mut s.save_token, "Stay signed in on this device"),
-                        );
-                        hint(ui, crate::token::storage_note());
-                        ui.add_space(10.0);
-                        if danger_button(ui, "Log out").clicked() {
-                            logout = true;
-                        }
+                    });
+                    toggle_row(ui, "Stay signed in", crate::token::storage_note(), &mut s.save_token, crate::token::available());
+                    action_row(ui, |ui| {
+                        logout = danger_button(ui, "Log out").clicked();
                     });
                 }
             }
@@ -527,7 +712,32 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{SETTINGS_INDEX, Settings, SettingsPage, ThemeName, search_matches, theme};
+
+    #[test]
+    fn settings_search_finds_controls_across_pages_by_their_aliases() {
+        let find = |query: &str| SETTINGS_INDEX.iter().filter_map(move |&(page, label, aliases)| {
+            search_matches(query, &format!("{label} {} {aliases}", page.label())).then_some((page, label))
+        }).collect::<Vec<_>>();
+        assert_eq!(find("spotify status"), [(SettingsPage::Chat, "Share game and Spotify activity")]);
+        assert_eq!(find("NITRO transfer"), [(SettingsPage::Boosts, "My Boosts")]);
+        assert!(find("not-a-setting").is_empty());
+    }
+
+    #[test]
+    fn campfire_keeps_a_separate_accent_across_settings_loads() {
+        let mut settings: Settings = serde_json::from_str(r#"{"theme":"Dark","accent":[10,20,30]}"#).unwrap();
+        assert_eq!(settings.accent_for(ThemeName::Campfire), theme::CAMPFIRE_ACCENT);
+        settings.select_theme(ThemeName::Campfire);
+        settings.campfire_accent = [220, 150, 90];
+
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(restored.active_theme() == ThemeName::Campfire);
+        assert!(restored.theme == ThemeName::Dark);
+        assert_eq!(restored.accent_for(restored.active_theme()), [220, 150, 90]);
+        assert_eq!(restored.accent_for(ThemeName::Dark), [10, 20, 30]);
+    }
 
     #[test]
     fn local_folder_overrides_win_over_imported_folders() {

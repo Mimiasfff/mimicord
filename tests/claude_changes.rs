@@ -10,6 +10,7 @@ fn loads_profile_details_and_updates_the_cached_note() {
         &json!({
             "user_profile": {"bio":"QA bio", "pronouns":"they/them", "banner":"banner", "accent_color":1234},
             "mutual_guilds":[{"id":"456"}],
+            "badges":[{"icon":"sample_badge","description":"Test badge"},{"icon":"../invalid","description":"Ignored"}],
             "mutual_friends":[{"id":"789", "global_name":"Friend", "avatar":"avatar"}],
         }),
         Some("Original note".into()),
@@ -22,6 +23,8 @@ fn loads_profile_details_and_updates_the_cached_note() {
     assert_eq!(profile.banner.as_deref(), Some("banner"));
     assert_eq!(profile.accent_color, Some(1234));
     assert_eq!(profile.mutual_guilds[0].name, "QA Server");
+    assert_eq!(profile.badges.len(), 1);
+    assert_eq!(profile.badges[0].description, "Test badge");
     assert_eq!(profile.mutual_friends[0].name, "Friend");
     assert_eq!(profile.mutual_friends_count, 1);
     assert_eq!(profile.note.as_deref(), Some("Original note"));

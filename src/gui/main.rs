@@ -13,6 +13,7 @@ mod call_dock;
 #[cfg(target_os = "linux")]
 mod call_window;
 mod account_controls;
+mod boost_ui;
 mod chat;
 mod emoji;
 mod images;
@@ -22,7 +23,10 @@ mod media;
 mod message_text;
 mod notify;
 mod paste;
+mod poll;
 mod profile;
+mod server_branding;
+mod server_manager;
 mod settings;
 mod sound;
 mod theme;

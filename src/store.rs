@@ -22,6 +22,7 @@ pub struct Guild {
     pub name: String,
     /// Server icon hash.
     pub icon: Option<String>,
+    pub boosts: crate::boosts::BoostStatus,
     /// Text channels only, in Discord's display order.
     pub channels: Vec<Channel>,
     /// Voice channels are separate from text history and the composer.
@@ -137,6 +138,14 @@ pub struct MutualFriend {
     pub avatar: Option<String>,
 }
 
+/// A profile badge (Nitro, HypeSquad, Active Developer, …) from the profile API.
+#[derive(Clone)]
+pub struct ProfileBadge {
+    /// Badge icon hash, served from the badge-icons CDN.
+    pub icon: String,
+    pub description: String,
+}
+
 /// Rich profile data from /users/{id}/profile plus the viewer's private note.
 #[derive(Clone, Default)]
 pub struct FullProfile {
@@ -147,6 +156,7 @@ pub struct FullProfile {
     pub mutual_guilds: Vec<MutualGuild>,
     pub mutual_friends: Vec<MutualFriend>,
     pub mutual_friends_count: u32,
+    pub badges: Vec<ProfileBadge>,
     pub note: Option<String>,
     /// True once the profile fetch has completed (success or not).
     pub loaded: bool,
@@ -319,7 +329,9 @@ impl Store {
             .unwrap_or("Unnamed server")
             .to_string();
         let icon = v["icon"].as_str().or_else(|| v["properties"]["icon"].as_str()).map(str::to_string);
-        let mut g = Guild { id, name, icon, channels: Vec::new(), voice_channels: Vec::new(), categories: HashMap::new() };
+        let mut boosts = crate::boosts::BoostStatus::default();
+        boosts.update(v);
+        let mut g = Guild { id, name, icon, boosts, channels: Vec::new(), voice_channels: Vec::new(), categories: HashMap::new() };
         let roles: HashMap<String, String> = v["roles"]
             .as_array()
             .into_iter()
@@ -503,6 +515,7 @@ impl Store {
             id: DM_ID.into(),
             name: "Direct Messages".into(),
             icon: None,
+            boosts: crate::boosts::BoostStatus::default(),
             channels: Vec::new(),
             voice_channels: Vec::new(),
             categories: HashMap::new(),
@@ -646,6 +659,18 @@ impl Store {
             .collect();
         let mutual_friends_count = profile["mutual_friends_count"].as_u64().unwrap_or(mutual_friends.len() as u64) as u32;
 
+        let badges = profile["badges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let icon = b["icon"].as_str().filter(|icon| {
+                    (1..=64).contains(&icon.len()) && icon.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                })?;
+                Some(ProfileBadge { icon: icon.to_string(), description: b["description"].as_str().unwrap_or_default().to_string() })
+            })
+            .collect();
+
         self.full_profiles.insert(
             user_id.to_string(),
             FullProfile {
@@ -656,6 +681,7 @@ impl Store {
                 mutual_guilds,
                 mutual_friends,
                 mutual_friends_count,
+                badges,
                 note,
                 loaded: true,
                 error: None,
@@ -850,7 +876,9 @@ impl Store {
     pub fn on_guild_create(&mut self, d: &Value) -> bool {
         let Some(g) = self.parse_guild(d) else { return false };
         match self.guilds.iter_mut().find(|x| x.id == g.id) {
-            Some(_) if !d["channels"].is_array() => return d["emojis"].is_array() || d["stickers"].is_array(),
+            Some(existing) if !d["channels"].is_array() => {
+                return existing.boosts.update(d) || d["emojis"].is_array() || d["stickers"].is_array();
+            }
             Some(existing) => *existing = g,
             None => self.guilds.push(g),
         }
@@ -863,8 +891,14 @@ impl Store {
         if let Some(name) = d["name"].as_str() {
             guild.name = name.to_string();
         }
+        let icon_changed = d.get("icon").is_some_and(|icon| {
+            let previous = guild.icon.clone();
+            guild.icon = icon.as_str().map(str::to_owned);
+            previous != guild.icon
+        });
+        let boosts_changed = guild.boosts.update(d);
         let expressions_changed = self.update_guild_expressions(id, d);
-        expressions_changed || d["name"].is_string()
+        expressions_changed || d["name"].is_string() || icon_changed || boosts_changed
     }
 
     pub fn on_guild_delete(&mut self, d: &Value) -> bool {
@@ -1044,6 +1078,39 @@ impl Store {
         if let Some(components) = d.get("components").and_then(|value| Deserialize::deserialize(value).ok()) {
             m.components = components;
         }
+        if let Some(poll) = d.get("poll") {
+            if let Ok(full) = Deserialize::deserialize(poll) {
+                m.poll = full;
+            } else if let Some(cached) = m.poll.as_mut()
+                && let Some(results) = poll.get("results").and_then(|value| Deserialize::deserialize(value).ok())
+            {
+                cached.results = results;
+            }
+        }
+        true
+    }
+
+    pub fn on_poll_vote(&mut self, d: &Value, added: bool) -> bool {
+        let (Some(channel), Some(message), Some(user), Some(answer)) = (
+            d["channel_id"].as_str(), d["message_id"].as_str(), d["user_id"].as_str(),
+            d["answer_id"].as_u64().and_then(|id| u32::try_from(id).ok()),
+        ) else { return false };
+        let own = self.my_id() == Some(user);
+        let Some(poll) = self.messages.get_mut(channel)
+            .and_then(|messages| messages.iter_mut().find(|entry| entry.id == message))
+            .and_then(|message| message.poll.as_mut())
+        else { return false };
+        if !poll.answers.iter().any(|entry| entry.answer_id == answer) { return false; }
+        let Some(results) = poll.results.as_mut().filter(|results| !results.is_finalized) else { return false };
+        if let Some(count) = results.answer_counts.iter_mut().find(|entry| entry.id == answer) {
+            if own && count.me_voted == added { return false; }
+            count.count = if added { count.count.saturating_add(1) } else { count.count.saturating_sub(1) };
+            if own { count.me_voted = added; }
+        } else if added {
+            results.answer_counts.push(crate::model::PollAnswerCount { id: answer, count: 1, me_voted: own });
+        } else {
+            return false;
+        }
         true
     }
 
@@ -1087,6 +1154,34 @@ mod tests {
         assert!(group.generated_name);
         assert!(group.icon.is_none());
         assert_eq!(group.recipients.len(), 2);
+    }
+
+    #[test]
+    fn poll_keeps_its_question_when_discord_updates_only_the_results() {
+        use serde_json::json;
+        let mut store = Store::default();
+        store.on_ready(&json!({"user":{"id":"1","username":"Tester"}}));
+        store.add_history("20", Vec::new(), false);
+        store.insert_message(serde_json::from_value(json!({
+            "id":"50", "channel_id":"20", "author":{"id":"2","username":"Friend"},
+            "poll":{
+                "question":{"text":"What should we play?"},
+                "answers":[{"answer_id":1,"poll_media":{"text":"Co-op"}}],
+                "results":{"is_finalized":false,"answer_counts":[]}
+            }
+        })).unwrap());
+        let vote = json!({"channel_id":"20","message_id":"50","user_id":"1","answer_id":1});
+        assert!(store.on_poll_vote(&vote, true));
+        assert!(!store.on_poll_vote(&vote, true));
+        let poll = store.messages["20"][0].poll.as_ref().unwrap();
+        assert!(poll.results.as_ref().unwrap().answer_counts[0].me_voted);
+        assert!(store.update_message(&json!({"channel_id":"20","id":"50","poll":{
+            "results":{"is_finalized":true,"answer_counts":[{"id":1,"count":4,"me_voted":true}]}
+        }})));
+        assert!(!store.on_poll_vote(&vote, false));
+        let poll = store.messages["20"][0].poll.as_ref().unwrap();
+        assert_eq!(poll.question.text.as_deref(), Some("What should we play?"));
+        assert_eq!(poll.results.as_ref().unwrap().answer_counts[0].count, 4);
     }
 
     #[test]

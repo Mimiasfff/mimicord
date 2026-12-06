@@ -293,18 +293,48 @@ fn participants(client: &Client, group: &Channel) -> Vec<(String, String)> {
     members
 }
 
-pub fn server_tag(ui: &mut Ui, images: &mut crate::images::Images, identity: &mimicord::model::ServerIdentity) {
+/// The small "server tag" pill shown next to a name. Hovering it reveals which
+/// server the tag is from (when you share that server).
+pub fn server_tag(
+    ui: &mut Ui,
+    images: &mut crate::images::Images,
+    store: &mimicord::store::Store,
+    identity: &mimicord::model::ServerIdentity,
+) {
     let Some(tag) = identity.active_tag() else { return };
-    egui::Frame::new().fill(theme::p().selected).corner_radius(5).inner_margin(egui::Margin::symmetric(5, 2))
+    let p = theme::p();
+    let server = identity
+        .identity_guild_id
+        .as_deref()
+        .and_then(|gid| store.guilds.iter().find(|g| g.id == gid))
+        .map(|g| g.name.as_str());
+
+    let resp = egui::Frame::new()
+        .fill(theme::mix(p.input, p.accent, 0.14))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if let (Some(guild), Some(badge)) = (identity.identity_guild_id.as_deref(), identity.badge.as_deref())
-                    && mimicord::model::sf(guild) != 0 && badge.len() == 32 && badge.bytes().all(|c| c.is_ascii_hexdigit())
-                    && let Some(uri) = images.media(&format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=32"), false)
+                    && mimicord::model::sf(guild) != 0
+                    && badge.len() == 32
+                    && badge.bytes().all(|c| c.is_ascii_hexdigit())
+                    && let Some(uri) =
+                        images.media(&format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=32"), false)
                 {
-                    ui.add(egui::Image::from_uri(uri).fit_to_exact_size(egui::vec2(12.0, 12.0)).show_loading_spinner(false));
+                    ui.add(egui::Image::from_uri(uri).fit_to_exact_size(egui::vec2(14.0, 14.0)).show_loading_spinner(false));
                 }
-                ui.label(RichText::new(tag).small().strong());
+                ui.label(RichText::new(tag).small().strong().color(p.strong));
             });
-        });
+        })
+        .response
+        .interact(egui::Sense::hover())
+        .on_hover_cursor(egui::CursorIcon::Help);
+
+    // Say which server the tag is from (name only when you share that server).
+    match &server {
+        Some(name) => resp.on_hover_text(format!("Server Tag · {name}")),
+        None => resp.on_hover_text("Server Tag"),
+    };
 }

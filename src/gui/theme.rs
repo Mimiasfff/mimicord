@@ -120,6 +120,29 @@ const FOREST: Palette = Palette {
     ..DARK
 };
 
+pub const CAMPFIRE_ACCENT: [u8; 3] = [255, 184, 119];
+
+const CAMPFIRE: Palette = Palette {
+    light: false,
+    rail: rgb(18, 31, 37),
+    sidebar: rgb(27, 43, 49),
+    bg: rgb(36, 54, 59),
+    input: rgb(48, 67, 74),
+    hover: rgb(44, 65, 72),
+    selected: rgb(65, 63, 56),
+    icon: rgb(41, 59, 64),
+    user_bar: rgb(24, 39, 44),
+    accent: rgb(CAMPFIRE_ACCENT[0], CAMPFIRE_ACCENT[1], CAMPFIRE_ACCENT[2]),
+    text: rgb(240, 222, 197),
+    strong: rgb(255, 241, 219),
+    muted: rgb(201, 185, 157),
+    faint: rgb(170, 178, 173),
+    red: rgb(236, 138, 120),
+    green: rgb(146, 186, 149),
+    yellow: rgb(240, 197, 117),
+    link: rgb(249, 197, 128),
+};
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeName {
     #[default]
@@ -128,10 +151,13 @@ pub enum ThemeName {
     Light,
     Ocean,
     Forest,
+    Campfire,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 5] = [Self::Dark, Self::Midnight, Self::Light, Self::Ocean, Self::Forest];
+    pub const ALL: [ThemeName; 6] = [
+        Self::Dark, Self::Midnight, Self::Light, Self::Ocean, Self::Forest, Self::Campfire,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -140,6 +166,7 @@ impl ThemeName {
             Self::Light => "Light",
             Self::Ocean => "Ocean",
             Self::Forest => "Forest",
+            Self::Campfire => "Campfire",
         }
     }
 
@@ -150,6 +177,7 @@ impl ThemeName {
             Self::Light => LIGHT,
             Self::Ocean => OCEAN,
             Self::Forest => FOREST,
+            Self::Campfire => CAMPFIRE,
         }
     }
 }

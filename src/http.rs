@@ -194,6 +194,194 @@ impl Http {
         Ok(base64::engine::general_purpose::STANDARD.decode(value)?)
     }
 
+
+    pub async fn guild_boosters(&self, guild: &str) -> Result<Vec<crate::boosts::GuildBooster>> {
+        if crate::model::sf(guild) == 0 { bail!("Unknown server."); }
+        Ok(self.send(self.client.get(format!("{API}/guilds/{guild}/premium/subscriptions")))
+            .await?.json().await?)
+    }
+
+    pub async fn boost_slots(&self) -> Result<Vec<crate::boosts::BoostSlot>> {
+        Ok(self.send(self.client.get(format!("{API}/users/@me/guilds/premium/subscription-slots")))
+            .await?.json().await?)
+    }
+
+    pub async fn apply_existing_boost(&self, guild: &str, slot: &str) -> Result<()> {
+        if [guild, slot].into_iter().any(|id| crate::model::sf(id) == 0) {
+            bail!("Unknown server or boost.");
+        }
+        if !self.boost_slots().await?.iter().any(|item| item.id == slot && item.available(chrono::Utc::now())) {
+            bail!("This boost is no longer available. Refresh your boosts and try again.");
+        }
+        self.send(self.client.put(format!("{API}/guilds/{guild}/premium/subscriptions"))
+            .json(&json!({"user_premium_guild_subscription_slot_ids": [slot]}))).await?;
+        Ok(())
+    }
+
+    pub async fn server_access(&self, guild: &str, actor: &str) -> Result<crate::server_admin::ServerAccess> {
+        use crate::server_admin::{Member, Server, ServerAccess};
+        if [guild, actor].into_iter().any(|id| crate::model::sf(id) == 0) {
+            bail!("Unknown server or account.");
+        }
+        let (server, member) = tokio::try_join!(
+            self.send(self.client.get(format!("{API}/guilds/{guild}"))),
+            self.send(self.client.get(format!("{API}/guilds/{guild}/members/{actor}")))
+        )?;
+        let server: Server = server.json().await?;
+        if server.id != guild { bail!("Discord returned a different server."); }
+        let member: Member = member.json().await?;
+        Ok(ServerAccess { server, actor: actor.to_owned(), member })
+    }
+
+    pub async fn server_channels(&self, guild: &str) -> Result<Vec<crate::model::Channel>> {
+        if crate::model::sf(guild) == 0 { bail!("Unknown server."); }
+        Ok(self.send(self.client.get(format!("{API}/guilds/{guild}/channels"))).await?.json().await?)
+    }
+
+    pub async fn server_bans(&self, guild: &str, after: Option<&str>) -> Result<Vec<crate::server_admin::BanEntry>> {
+        if crate::model::sf(guild) == 0 { bail!("Unknown server."); }
+        let mut url = format!("{API}/guilds/{guild}/bans?limit=50");
+        if let Some(after) = after.filter(|id| crate::model::sf(id) != 0) {
+            url.push_str("&after=");
+            url.push_str(after);
+        }
+        Ok(self.send(self.client.get(url)).await?.json().await?)
+    }
+
+    pub async fn server_action(
+        &self, guild: &str, actor: &str, action: crate::server_admin::ServerAction, reason: &str,
+    ) -> Result<serde_json::Value> {
+        use crate::server_admin::{CHANNELS, MESSAGES, Member, ServerAction};
+
+        let access = self.server_access(guild, actor).await?;
+        let permission = action.permission();
+        let member_id = match &action {
+            ServerAction::Kick { user } | ServerAction::Ban { user, .. } | ServerAction::Timeout { user, .. } => Some(user),
+            _ => None,
+        };
+        if let Some(user) = member_id {
+            if crate::model::sf(user) == 0 || !access.allows(permission) || actor == user || access.server.owner_id == *user {
+                bail!("You cannot moderate this member.");
+            }
+            let member: Member = self.send(self.client.get(format!("{API}/guilds/{guild}/members/{user}"))).await?.json().await?;
+            if !access.can_moderate(user, &member, permission) { bail!("This member is protected by server ownership, role hierarchy, or administrator permissions."); }
+            if matches!(action, ServerAction::Timeout { minutes: None, .. }) && member.communication_disabled_until.is_none() {
+                bail!("This member has no timeout to remove.");
+            }
+        }
+
+        if !matches!(action, ServerAction::DeleteMessage { .. } | ServerAction::RenameChannel { .. })
+            && !access.allows(permission)
+        {
+            bail!("You do not have permission for this server action.");
+        }
+
+        let get_channel = |id: String| async move {
+            if crate::model::sf(&id) == 0 { bail!("Unknown channel."); }
+            let channel: crate::model::Channel = serde_json::from_value(self.linked_channel(&id).await?)?;
+            if channel.id != id || channel.guild_id.as_deref() != Some(guild) {
+                bail!("This channel does not belong to the selected server.");
+            }
+            Ok::<_, anyhow::Error>(channel)
+        };
+        let valid_name = |name: &str, max: usize| !name.trim().is_empty()
+            && name.chars().count() <= max && !name.chars().any(char::is_control);
+        let request = match action {
+            ServerAction::BoostHeader { show } => {
+                self.client.patch(format!("{API}/guilds/{guild}"))
+                    .json(&json!({ "premium_progress_bar_enabled": show }))
+            }
+            ServerAction::BrandImage { image, file } => {
+                if file.is_some() && !image.permitted(&access.server) {
+                    bail!("Discord has not enabled {} uploads for this server.", image.label().to_ascii_lowercase());
+                }
+                let data = if let Some(path) = file {
+                    let animated = image.animated(&access.server);
+                    Some(tokio::task::spawn_blocking(move || image.image_data(&path, animated)).await??)
+                } else {
+                    None
+                };
+                let mut body = serde_json::Map::new();
+                body.insert(image.field().to_owned(), json!(data));
+                self.client.patch(format!("{API}/guilds/{guild}")).json(&body)
+            }
+            ServerAction::Vanity { code } => {
+                if !access.allows(crate::server_admin::CREATE_INVITE) || !access.server.can_edit_vanity(code.is_none()) {
+                    bail!("This server or your role cannot change the vanity invite.");
+                }
+                let code = match code.as_deref() {
+                    Some(input) => Some(crate::server_admin::vanity_code(input)
+                        .ok_or_else(|| anyhow::anyhow!("Use 2–25 letters, numbers, or dashes for the vanity code."))?),
+                    None => None,
+                };
+                self.client.patch(format!("{API}/guilds/{guild}/vanity-url")).json(&json!({ "code": code }))
+            }
+            ServerAction::Overview { name, description, verification } => {
+                if !valid_name(&name, 100) || name.chars().count() < 2 || verification > 4
+                    || description.as_ref().is_some_and(|text| text.chars().count() > 120)
+                { bail!("Enter a server name of 2–100 characters and a description of up to 120 characters."); }
+                let mut data = json!({ "name": name, "verification_level": verification });
+                if description != access.server.description { data["description"] = json!(description); }
+                self.client.patch(format!("{API}/guilds/{guild}")).json(&data)
+            }
+            ServerAction::CreateChannel { name, kind } => {
+                if !valid_name(&name, 100) || !matches!(kind, 0 | 2 | 4) { bail!("Enter a valid channel name."); }
+                self.client.post(format!("{API}/guilds/{guild}/channels")).json(&json!({ "name": name, "type": kind }))
+            }
+            ServerAction::RenameChannel { id, name } => {
+                if !valid_name(&name, 100) { bail!("Enter a valid channel name."); }
+                let channel = get_channel(id.clone()).await?;
+                if !access.channel_allows(&channel.permission_overwrites, CHANNELS) { bail!("You cannot manage this channel."); }
+                self.client.patch(format!("{API}/channels/{id}")).json(&json!({ "name": name }))
+            }
+            ServerAction::CreateRole { name } => {
+                if !valid_name(&name, 100) { bail!("Enter a valid role name."); }
+                self.client.post(format!("{API}/guilds/{guild}/roles")).json(&json!({ "name": name, "permissions": "0" }))
+            }
+            ServerAction::RenameRole { id, name } => {
+                if !valid_name(&name, 100) || !access.server.roles.iter().any(|role| role.id == id && access.can_edit_role(role)) {
+                    bail!("That role cannot be renamed.");
+                }
+                self.client.patch(format!("{API}/guilds/{guild}/roles/{id}")).json(&json!({ "name": name }))
+            }
+            ServerAction::Kick { user } => self.client.delete(format!("{API}/guilds/{guild}/members/{user}")),
+            ServerAction::Ban { user, delete_seconds } => {
+                if delete_seconds > 7 * 86_400 { bail!("A ban can remove up to seven days of messages."); }
+                self.client.put(format!("{API}/guilds/{guild}/bans/{user}")).json(&json!({ "delete_message_seconds": delete_seconds }))
+            }
+            ServerAction::Unban { user } => {
+                if crate::model::sf(&user) == 0 { bail!("Unknown user."); }
+                self.client.delete(format!("{API}/guilds/{guild}/bans/{user}"))
+            }
+            ServerAction::Timeout { user, minutes } => {
+                if minutes.is_some_and(|minutes| !(1..=40_320).contains(&minutes)) { bail!("Invalid timeout duration."); }
+                let until = minutes.map(|minutes| (chrono::Utc::now() + chrono::Duration::minutes(i64::from(minutes))).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                self.client.patch(format!("{API}/guilds/{guild}/members/{user}")).json(&json!({ "communication_disabled_until": until }))
+            }
+            ServerAction::DeleteMessage { channel, message, own } => {
+                if crate::model::sf(&message) == 0 { bail!("Unknown message."); }
+                let record = get_channel(channel.clone()).await?;
+                let parent;
+                let overwrites = if matches!(record.kind, 10..=12) {
+                    let id = record.parent_id.ok_or_else(|| anyhow::anyhow!("Thread parent is unknown."))?;
+                    parent = get_channel(id).await?;
+                    &parent.permission_overwrites
+                } else {
+                    &record.permission_overwrites
+                };
+                if !own && !access.channel_allows(overwrites, MESSAGES) { bail!("You cannot delete other members’ messages in this channel."); }
+                self.client.delete(format!("{API}/channels/{channel}/messages/{message}"))
+            }
+        };
+        let reason = reason.trim();
+        let request = if reason.is_empty() { request } else {
+            request.header("X-Audit-Log-Reason", percent_encode(&reason.chars().take(512).collect::<String>()))
+        };
+        let reply = self.send(request).await?;
+        if reply.status() == reqwest::StatusCode::NO_CONTENT { return Ok(Value::Null); }
+        Ok(reply.json().await?)
+    }
+
     pub async fn read_account_status(&self) -> Result<Option<String>> {
         let settings = self.preloaded_settings().await?;
         let field = settings_status(&settings).and_then(|(_, status)| status)

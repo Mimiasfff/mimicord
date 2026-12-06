@@ -151,7 +151,29 @@ fn card(
         }
 
         if let Some(identity) = store.server_identity(user_id) {
-            crate::account_controls::server_tag(ui, images, identity);
+            crate::account_controls::server_tag(ui, images, store, identity);
+        }
+
+        // Profile badges (Nitro, HypeSquad, Active Developer, …).
+        if let Some(badges) = profile.map(|pr| &pr.badges).filter(|b| !b.is_empty()) {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for b in badges {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                    let url = format!("https://cdn.discordapp.com/badge-icons/{}.png?size=24", b.icon);
+                    let icon = images.media(&url, false).map(|uri| egui::Image::from_uri(uri).show_loading_spinner(false));
+                    if let Some(icon) = icon.as_ref().filter(|icon| matches!(
+                        icon.load_for_size(ui.ctx(), rect.size()),
+                        Ok(egui::load::TexturePoll::Ready { .. })
+                    )) {
+                        icon.paint_at(ui, rect);
+                    } else {
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "◆", egui::FontId::proportional(12.0), p.muted);
+                    }
+                    resp.on_hover_text(if b.description.is_empty() { "Discord profile badge" } else { &b.description });
+                }
+            });
         }
 
         // Custom status / activity line.

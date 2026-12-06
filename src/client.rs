@@ -317,6 +317,11 @@ impl Client {
         })
     }
 
+    /// Gives the server manager access to the current client's REST session and runtime.
+    pub fn server_transport(&self) -> (Http, Handle) {
+        (self.http.clone(), self.rt.clone())
+    }
+
     /// Sets our online status for everyone else (online / idle / dnd / invisible).
     pub fn set_status(&mut self, status: &str) {
         use std::sync::atomic::Ordering;
@@ -903,6 +908,9 @@ impl Client {
                 true
             }
             "MESSAGE_UPDATE" => self.store.update_message(&d),
+            "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => {
+                self.store.on_poll_vote(&d, t == "MESSAGE_POLL_VOTE_ADD")
+            }
             "MESSAGE_DELETE" => match (d["channel_id"].as_str(), d["id"].as_str()) {
                 (Some(c), Some(id)) => self.store.delete_messages(c, &[id]),
                 _ => false,

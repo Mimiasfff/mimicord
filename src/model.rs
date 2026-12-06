@@ -86,6 +86,8 @@ pub struct Channel {
     #[serde(default)]
     pub permissions: Option<String>,
     #[serde(default)]
+    pub permission_overwrites: Vec<crate::server_admin::Overwrite>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub position: Option<i64>,
@@ -317,6 +319,45 @@ pub struct MessageComponent {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Poll {
+    pub question: PollMedia,
+    #[serde(default)]
+    pub answers: Vec<PollAnswer>,
+    pub expiry: Option<String>,
+    #[serde(default)]
+    pub allow_multiselect: bool,
+    pub results: Option<PollResults>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PollMedia {
+    pub text: Option<String>,
+    pub emoji: Option<Emoji>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PollAnswer {
+    pub answer_id: u32,
+    pub poll_media: PollMedia,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PollResults {
+    #[serde(default)]
+    pub is_finalized: bool,
+    #[serde(default)]
+    pub answer_counts: Vec<PollAnswerCount>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PollAnswerCount {
+    pub id: u32,
+    pub count: u64,
+    #[serde(default)]
+    pub me_voted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Message {
     pub id: String,
     #[serde(rename = "type", default)]
@@ -343,6 +384,8 @@ pub struct Message {
     pub embeds: Vec<Embed>,
     #[serde(default)]
     pub components: Vec<MessageComponent>,
+    #[serde(default)]
+    pub poll: Option<Poll>,
     #[serde(default)]
     pub sticker_items: Vec<StickerItem>,
     #[serde(default)]

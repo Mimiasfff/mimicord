@@ -1,6 +1,6 @@
 # Build from this checkout with bash build-linux.sh package.
 pkgname=mimicord
-pkgver=0.1.7
+pkgver=0.1.10
 pkgrel=1
 pkgdesc='Lightweight native chat client'
 arch=('x86_64')

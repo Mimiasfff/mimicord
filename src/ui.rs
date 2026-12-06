@@ -225,6 +225,12 @@ fn build_lines(app: &App, cid: &str, width: usize) -> Vec<Line<'static>> {
         if !m.sticker_items.is_empty() {
             lines.push(Line::styled("[sticker]", dim()));
         }
+        if let Some(poll) = &m.poll {
+            lines.push(Line::styled(format!("[poll] {}", poll.question.text.as_deref().unwrap_or("Poll")), dim()));
+            for answer in &poll.answers {
+                lines.push(Line::styled(format!("  • {}", answer.poll_media.text.as_deref().unwrap_or("Emoji answer")), dim()));
+            }
+        }
     }
     lines
 }
