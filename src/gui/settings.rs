@@ -49,6 +49,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Remember the token (encrypted) between launches.
     pub save_token: bool,
+    /// Share this PC's game & Spotify activity to Discord (user accounts only).
+    pub share_activity: bool,
     pub keybinds: Vec<crate::keybinds::Binding>,
 }
 
@@ -76,6 +78,7 @@ impl Default for Settings {
             check_updates: true,
             close_to_tray: true,
             save_token: false,
+            share_activity: false,
             keybinds: crate::keybinds::defaults(),
         }
     }
@@ -471,6 +474,14 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                     card(ui, "Notifications", |ui| {
                         ui.checkbox(&mut s.notifications, "Desktop notifications for DMs and mentions");
                         ui.checkbox(&mut s.close_to_tray, "Closing the window keeps Mimicord running in the tray");
+                    });
+
+                    card(ui, "Activity status", |ui| {
+                        ui.checkbox(&mut s.share_activity, "Share my game & Spotify activity to Discord");
+                        hint(
+                            ui,
+                            "Shows what you're playing (and what Spotify is playing) to others, like Discord's own game detection. Windows only; user accounts only.",
+                        );
                     });
 
                     let sounds = crate::sound::list();

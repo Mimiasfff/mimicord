@@ -7,6 +7,7 @@
 // No console window behind the app in release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod activity;
 #[cfg(windows)]
 mod call_dock;
 #[cfg(target_os = "linux")]
@@ -149,6 +150,8 @@ struct GuiApp {
     remember_login: bool,
     session_token: Option<String>,
     want_logout: bool,
+    /// Game / Spotify activity sync (started while logged in + enabled).
+    activity: Option<activity::ActivitySync>,
     #[cfg(windows)]
     call: call_dock::CallDock,
     #[cfg(target_os = "linux")]
@@ -177,6 +180,7 @@ impl GuiApp {
             remember_login: false,
             session_token: None,
             want_logout: false,
+            activity: None,
             #[cfg(windows)]
             call: call_dock::CallDock::default(),
             #[cfg(target_os = "linux")]
@@ -299,9 +303,28 @@ impl eframe::App for GuiApp {
         let focused = ctx.input(|i| i.focused);
         let mut typing_active = false;
         let mut badge = 0usize;
+        // Stop activity sync when logged out.
+        if !matches!(self.screen, Screen::Chat(_)) {
+            self.activity = None;
+        }
         if let Screen::Chat(chat) = &mut self.screen {
             chat.client.focused = focused && !self.hidden;
             chat.pump();
+
+            // Sync this PC's game / Spotify activity to Discord (user accounts).
+            let want_activity = self.settings.share_activity && !chat.client.bot;
+            if want_activity && self.activity.is_none() {
+                self.activity = Some(activity::ActivitySync::start(&self.rt, ctx));
+            } else if !want_activity && self.activity.is_some() {
+                self.activity = None; // Drop stops the poll task.
+                chat.client.set_activities(Vec::new());
+            }
+            if let Some(sync) = &self.activity
+                && let Some(acts) = sync.take()
+            {
+                chat.client.set_activities(acts);
+            }
+
             // Fire notifications and flash the taskbar for DMs/mentions.
             let notes = std::mem::take(&mut chat.client.notifications);
             if !notes.is_empty() {

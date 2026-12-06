@@ -200,6 +200,8 @@ pub struct Client {
     status_write: Arc<tokio::sync::Mutex<()>>,
     /// Our own custom status text (None = cleared).
     pub my_custom_status: Option<String>,
+    /// Game / Spotify activities synced from this PC (broadcast in our presence).
+    my_activities: Vec<Value>,
     /// Saved GIFs, once loaded.
     pub gifs: Option<Vec<FavoriteGif>>,
     pub gifs_loading: bool,
@@ -243,11 +245,14 @@ fn interaction_nonce() -> String {
     nonce.to_string()
 }
 
-fn presence_payload(status: &str, custom: Option<&str>) -> Value {
-    let activities = match custom {
-        Some(text) => json!([{ "type": 4, "name": "Custom Status", "state": text }]),
-        None => json!([]),
-    };
+fn presence_payload(status: &str, custom: Option<&str>, extra: &[Value]) -> Value {
+    // Custom status first (Discord shows it as the status line), then any
+    // synced game / Spotify activities.
+    let mut activities: Vec<Value> = Vec::new();
+    if let Some(text) = custom {
+        activities.push(json!({ "type": 4, "name": "Custom Status", "state": text }));
+    }
+    activities.extend(extra.iter().cloned());
     json!({ "status": status, "since": 0, "activities": activities, "afk": false })
 }
 
@@ -256,7 +261,7 @@ impl Client {
     pub fn start(token: String, bot: bool, tx: EventTx, rt: Handle) -> anyhow::Result<Self> {
         let http = Http::new(&token, bot)?;
         let (cmds, cmd_rx) = unbounded_channel();
-        let (presence, presence_rx) = watch::channel(presence_payload("online", None));
+        let (presence, presence_rx) = watch::channel(presence_payload("online", None, &[]));
         let status_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (startup_status, startup_revision, startup_http, startup_tx) =
             (presence.clone(), status_revision.clone(), http.clone(), tx.clone());
@@ -265,7 +270,7 @@ impl Client {
                 && let Ok(Ok(Some(status))) = tokio::time::timeout(Duration::from_secs(3), startup_http.read_account_status()).await
                 && startup_revision.load(std::sync::atomic::Ordering::Relaxed) == 0
             {
-                startup_status.send_replace(presence_payload(&status, None));
+                startup_status.send_replace(presence_payload(&status, None, &[]));
                 startup_tx.send(AppEvent::AccountStatusLoaded(status));
             }
             crate::gateway::run(token, bot, startup_tx, cmd_rx, presence_rx).await;
@@ -288,6 +293,7 @@ impl Client {
             status_revision,
             status_write: Arc::new(tokio::sync::Mutex::new(())),
             my_custom_status: None,
+            my_activities: Vec::new(),
             gifs: None,
             gifs_loading: false,
             gif_error: None,
@@ -462,13 +468,24 @@ impl Client {
         self.send_presence();
     }
 
-    /// Sends our current status + custom status to the gateway (op 3).
+    /// Sends our current status + custom status + synced activities (op 3).
     fn send_presence(&mut self) {
         self.presence.send_replace(presence_payload(
             &self.my_status,
             self.my_custom_status.as_deref(),
+            &self.my_activities,
         ));
         self.set_own_presence();
+    }
+
+    /// Replaces the game/Spotify activities synced from this PC and rebroadcasts
+    /// presence. A no-op if nothing changed (avoids spamming the gateway).
+    pub fn set_activities(&mut self, activities: Vec<Value>) {
+        if self.bot || activities == self.my_activities {
+            return;
+        }
+        self.my_activities = activities;
+        self.send_presence();
     }
 
     /// Fetches a user's full profile (bio, pronouns, mutuals) and note, once.
