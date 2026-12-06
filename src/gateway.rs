@@ -289,6 +289,8 @@ mod tests {
                         }
                     }
                     ws.send(text(json!({"op":7}))).await.unwrap();
+                    // Let the client read the reconnect message before closing TCP.
+                    while let Some(Ok(_)) = ws.next().await {}
                 };
                 let (outcome, ()) = tokio::join!(
                     connect_once("fixture", false, &mut session, &mut seq, &tx, &mut commands, &mut presence),
