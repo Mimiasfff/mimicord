@@ -256,7 +256,13 @@ mod tests {
     use tokio_tungstenite::accept_async;
 
     #[test]
-    fn resume_sends_latest_dnd_and_custom_status_to_the_gateway() {
+    fn resume_sends_latest_presence_and_custom_status_to_the_gateway() {
+        for status in ["online", "idle", "dnd", "invisible"] {
+            assert_presence_after_resume(status);
+        }
+    }
+
+    fn assert_presence_after_resume(status: &str) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -268,7 +274,7 @@ mod tests {
                 let mut seq = Some(1);
                 let (tx, _events) = crate::client::channel(None);
                 let (_commands, mut commands) = unbounded_channel();
-                let desired = json!({"status":"dnd", "since":0, "afk":false, "activities":[
+                let desired = json!({"status":status, "since":0, "afk":false, "activities":[
                     {"type":4, "name":"Custom Status", "state":"Fixture status"}
                 ]});
                 let (_publisher, mut presence) = watch::channel(desired.clone());

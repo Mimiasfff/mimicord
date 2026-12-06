@@ -146,14 +146,21 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
             for part in content_parts(&span.text, store) {
                 match part {
                     MessagePart::Mention(value) => job.append(&value, 0.0, mention.clone()),
+                    MessagePart::ChannelMention { id, label } => {
+                        let offset = job.text.chars().count();
+                        job.append(&label, 0.0, mention.clone());
+                        actions.push((
+                            offset..job.text.chars().count(), spoiler, false, None, Some(id.to_owned()),
+                        ));
+                    }
                     MessagePart::Text(value) => {
                         let mut start = 0;
                         if let Some(marker) = marker.filter(|_| look.images) {
                             for (offset, grapheme) in value.grapheme_indices(true) {
-                                if !grapheme.is_ascii()
+                                if !grapheme.is_ascii() && !grapheme.contains('\u{fe0e}')
                                     && let Some(emoji) = emojis::get(grapheme)
                                     && let Some(url) = emoji::twemoji_url(emoji.as_str())
-                                    && let Some(uri) = images.media(&url, false)
+                                    && let Some(uri) = inline_texture(ui, images, &url, false)
                                 {
                                     append_text(
                                         &mut job,
@@ -177,10 +184,8 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
                     }
                     MessagePart::CustomEmoji { name, id, animated } => {
                         if let Some(marker) = marker.filter(|_| look.images) {
-                            let ext = if animated { "gif" } else { "webp" };
-                            let url =
-                                format!("https://cdn.discordapp.com/emojis/{id}.{ext}?size=48");
-                            if let Some(uri) = images.media(&url, animated && look.animate) {
+                            let url = emoji::custom_url(id, animated);
+                            if let Some(uri) = inline_texture(ui, images, &url, animated && look.animate) {
                                 append_emoji(&mut job, &mut inline, marker, uri, &format);
                                 continue;
                             }
@@ -196,6 +201,7 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
                 spoiler,
                 hidden,
                 style.link.clone(),
+                None,
             ));
         }
     }
@@ -226,19 +232,23 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
 
     if let Some(pos) = response.hover_pos() {
         let character = galley.cursor_from_pos(pos - origin).index.0;
-        if let Some((_, spoiler, hidden, link)) = actions
+        if let Some((_, spoiler, hidden, link, channel)) = actions
             .iter()
             .find(|(range, ..)| range.contains(&character))
         {
             if response.clicked() {
                 if *hidden {
                     ui.data_mut(|data| data.insert_temp(*spoiler, true));
+                } else if let Some(channel) = channel {
+                    media::open_channel_mention(ui, channel);
                 } else if let Some(link) = link {
-                    media::open(ui, link);
+                    media::open_chat_link(ui, link);
                 }
             }
             let hint = if *hidden {
                 "Reveal spoiler"
+            } else if channel.is_some() {
+                "Open channel in Mimicord"
             } else {
                 link.as_deref().unwrap_or_default()
             };
@@ -258,13 +268,24 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
                 let center = origin
                     + row.pos.to_vec2()
                     + vec2(glyph.pos.x + glyph.advance_width * 0.5, row.size.y * 0.5);
-                egui::Image::from_uri(uri)
-                    .show_loading_spinner(false)
-                    .paint_at(ui, Rect::from_center_size(center, vec2(size, size)));
+                let rect = Rect::from_center_size(center, vec2(size, size));
+                if ui.is_rect_visible(rect) {
+                    egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, rect);
+                }
             }
         }
     }
 }
+/// Keep the textual fallback until a texture can actually be painted.
+fn inline_texture(ui: &Ui, images: &mut Images, url: &str, animate: bool) -> Option<String> {
+    let uri = images.media(url, animate)?;
+    let image = egui::Image::from_uri(uri.as_str());
+    match image.load_for_size(ui.ctx(), vec2(20.0, 20.0)) {
+        Ok(egui::load::TexturePoll::Ready { .. }) => Some(uri),
+        _ => None,
+    }
+}
+
 fn append_emoji(
     job: &mut LayoutJob,
     inline: &mut Vec<String>,

@@ -150,6 +150,10 @@ fn card(
             ui.label(RichText::new(pronouns).small().color(p.muted));
         }
 
+        if let Some(identity) = store.server_identity(user_id) {
+            crate::account_controls::server_tag(ui, images, identity);
+        }
+
         // Custom status / activity line.
         if let Some(activity) = presence.and_then(|pr| pr.activity.as_deref()) {
             ui.add_space(2.0);

@@ -15,6 +15,8 @@ pub struct User {
     pub username: String,
     #[serde(default)]
     pub global_name: Option<String>,
+    #[serde(default)]
+    pub bot: bool,
     /// Avatar image hash (None = default avatar).
     #[serde(default)]
     pub avatar: Option<String>,
@@ -22,6 +24,36 @@ pub struct User {
     pub bio: Option<String>,
     #[serde(default)]
     pub pronouns: Option<String>,
+    #[serde(default)]
+    pub primary_guild: Option<ServerIdentity>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerIdentity {
+    #[serde(default)]
+    pub identity_guild_id: Option<String>,
+    #[serde(default)]
+    pub identity_enabled: Option<bool>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+}
+
+impl ServerIdentity {
+    pub fn active_tag(&self) -> Option<&str> {
+        self.tag.as_deref().filter(|tag| {
+            self.identity_enabled == Some(true) && !tag.trim().is_empty()
+                && tag.chars().count() <= 4 && !tag.chars().any(char::is_control)
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerTagChoice {
+    pub id: String,
+    pub name: String,
+    pub tag: Option<String>,
 }
 
 impl User {
@@ -70,11 +102,19 @@ pub struct Channel {
     /// Group DM icon hash.
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub application_id: Option<String>,
+    #[serde(skip)]
+    pub generated_name: bool,
 }
 
 impl Channel {
     pub fn is_text(&self) -> bool {
-        matches!(self.kind, kind::GUILD_TEXT | kind::ANNOUNCEMENT)
+        matches!(self.kind, kind::GUILD_TEXT | kind::ANNOUNCEMENT | 10..=12)
     }
     pub fn is_obfuscated(&self) -> bool {
         self.flags & (1 << 17) != 0
@@ -228,13 +268,42 @@ pub struct ReplyTo {
     pub content: String,
 }
 
-/// A message action row, button, or nested layout component.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ComponentOption {
+    pub label: String,
+    pub value: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageApplication {
+    pub id: String,
+}
+
+/// A message action row, button, select menu, or nested layout component.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageComponent {
     #[serde(rename = "type")]
     pub kind: u8,
     #[serde(default)]
     pub style: u8,
+    #[serde(default)]
+    pub custom_id: Option<String>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub options: Vec<ComponentOption>,
+    #[serde(default)]
+    pub min_values: Option<usize>,
+    #[serde(default)]
+    pub max_values: Option<usize>,
+    #[serde(default)]
+    pub channel_types: Vec<u8>,
+    #[serde(default)]
+    pub sku_id: Option<String>,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -254,6 +323,14 @@ pub struct Message {
     pub kind: u8,
     pub channel_id: String,
     pub author: User,
+    #[serde(default)]
+    pub application_id: Option<String>,
+    #[serde(default)]
+    pub application: Option<MessageApplication>,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub flags: u64,
     #[serde(default)]
     pub content: String,
     #[serde(default)]
@@ -276,6 +353,66 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     #[serde(default)]
     pub referenced_message: Option<Box<ReplyTo>>,
+}
+
+impl Message {
+    pub fn button_application_id(&self) -> Option<&str> {
+        [
+            self.application_id.as_deref(),
+            self.application.as_ref().map(|app| app.id.as_str()),
+            Some(self.author.id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| sf(id) != 0)
+    }
+
+    pub fn action_component(&self, kind: u8, custom_id: &str) -> Option<&MessageComponent> {
+        MessageComponent::find_action(&self.components, kind, custom_id)
+    }
+}
+
+impl MessageComponent {
+    pub fn action_id(&self) -> Option<&str> {
+        self.custom_id.as_deref().filter(|id| {
+            !self.disabled && (self.kind == 2 && self.url.is_none() && self.sku_id.is_none()
+                && !matches!(self.style, 5 | 6) || matches!(self.kind, 3 | 5..=8))
+                && !id.is_empty() && id.chars().count() <= 100
+        })
+    }
+
+    pub fn selection_limits(&self) -> (usize, usize) {
+        let max = self.max_values.unwrap_or(1).min(25);
+        (self.min_values.unwrap_or(1).min(25), max)
+    }
+
+    pub fn accepts_values(&self, values: &[String]) -> bool {
+        if self.kind == 2 {
+            return values.is_empty();
+        }
+        let (min, max) = self.selection_limits();
+        (min..=max).contains(&values.len())
+            && values.iter().enumerate().all(|(index, value)| {
+                !values[..index].contains(value)
+                    && if self.kind == 3 {
+                        self.options.iter().any(|option| &option.value == value)
+                    } else {
+                        sf(value) != 0
+                    }
+            })
+    }
+
+    fn find_action<'a>(components: &'a [Self], kind: u8, custom_id: &str) -> Option<&'a Self> {
+        components.iter().find_map(|component| {
+            if component.kind == kind && component.action_id() == Some(custom_id) {
+                return Some(component);
+            }
+            Self::find_action(&component.components, kind, custom_id).or_else(|| {
+                component.accessory.as_deref()
+                    .and_then(|child| Self::find_action(std::slice::from_ref(child), kind, custom_id))
+            })
+        })
+    }
 }
 
 /// A custom server emoji used in someone's custom status (rendered as an image).

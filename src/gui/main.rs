@@ -11,6 +11,7 @@
 mod call_dock;
 #[cfg(target_os = "linux")]
 mod call_window;
+mod account_controls;
 mod chat;
 mod emoji;
 mod images;

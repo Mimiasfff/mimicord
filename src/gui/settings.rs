@@ -481,6 +481,7 @@ pub fn settings_ui(ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32) -> 
                 SettingsPage::Shortcuts => {
                     card(ui, "Keyboard shortcuts", |ui| {
                         crate::keybinds::settings(ui, &mut s.keybinds);
+                        hint(ui, "Mouse Back and Forward revisit your recently opened channels.");
                     });
                 }
                 SettingsPage::Updates => {

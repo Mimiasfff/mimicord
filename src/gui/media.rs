@@ -13,7 +13,6 @@ use mimicord::model::{Attachment, Embed, EmbedMedia, Reaction, ReplyTo, StickerI
 use crate::images::Images;
 use crate::theme::{self, Palette, semibold};
 
-const CDN: &str = "https://cdn.discordapp.com";
 const MAX: Vec2 = Vec2::new(400.0, 300.0);
 
 /// What the current settings allow.
@@ -440,17 +439,34 @@ fn field_block(ui: &mut Ui, f: &mimicord::model::EmbedField, images: &mut Images
     }
 }
 
-pub fn message_components(ui: &mut Ui, components: &[mimicord::model::MessageComponent], original: &str) {
+pub fn message_components(ui: &mut Ui, components: &[mimicord::model::MessageComponent])
+    -> Option<mimicord::model::MessageComponent>
+{
+    let mut clicked = None;
+    draw_components(ui, components, &mut clicked);
+    clicked
+}
+
+fn draw_components(
+    ui: &mut Ui,
+    components: &[mimicord::model::MessageComponent],
+    clicked: &mut Option<mimicord::model::MessageComponent>,
+) {
     for component in components {
         match component.kind {
             1 => {
-                ui.horizontal_wrapped(|ui| message_components(ui, &component.components, original));
+                ui.horizontal_wrapped(|ui| draw_components(ui, &component.components, clicked));
             }
             2 => {
                 let palette = theme::p();
-                let label = if component.label.is_empty() { "Open action" } else { &component.label };
+                let label = if component.label.is_empty() {
+                    if component.sku_id.is_some() { "Premium" } else { "Open action" }
+                } else {
+                    &component.label
+                };
                 let direct = component.url.as_deref().filter(|url| component.style == 5 && web_link(url));
-                let available = !component.disabled && (component.style != 5 || direct.is_some());
+                let action = component.action_id();
+                let available = !component.disabled && (direct.is_some() || action.is_some());
                 let fill = match component.style {
                     1 => palette.accent,
                     3 => palette.green,
@@ -463,27 +479,80 @@ pub fn message_components(ui: &mut Ui, components: &[mimicord::model::MessageCom
                     palette.strong
                 })).fill(fill);
                 let hint = match (available, direct) {
+                    (false, _) if component.sku_id.is_some() => "Purchases are handled by Discord",
                     (false, _) => "Unavailable",
                     (true, Some(url)) => url,
-                    (true, None) => "Open this message in Discord to use the action",
+                    (true, None) => "Use this bot action",
                 };
                 if ui.add_enabled(available, button).on_hover_text(hint).clicked() {
-                    open(ui, direct.unwrap_or(original));
+                    if let Some(url) = direct {
+                        open_chat_link(ui, url);
+                    } else {
+                        *clicked = Some(component.clone());
+                    }
                 }
             }
             3 | 5..=8 => {
-                if ui.add_enabled(!component.disabled, egui::Button::new("Open menu in Discord")).clicked() {
-                    open(ui, original);
+                let label = component.placeholder.as_deref().filter(|label| !label.is_empty())
+                    .unwrap_or("Choose an option");
+                if ui.add_enabled(component.action_id().is_some(), egui::Button::new(format!("{label}  ▾"))).clicked() {
+                    *clicked = Some(component.clone());
                 }
             }
             _ => {
-                message_components(ui, &component.components, original);
+                draw_components(ui, &component.components, clicked);
                 if let Some(accessory) = &component.accessory {
-                    message_components(ui, std::slice::from_ref(accessory.as_ref()), original);
+                    draw_components(ui, std::slice::from_ref(accessory.as_ref()), clicked);
                 }
             }
         }
     }
+}
+
+fn channel_link(url: &str) -> Option<mimicord::client::ChannelLink> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.host_str(), Some("discord.com" | "canary.discord.com" | "ptb.discord.com" | "discordapp.com"))
+    {
+        return None;
+    }
+    let mut path = url.path_segments()?;
+    if path.next()? != "channels" { return None; }
+    let guild = path.next()?;
+    let channel = path.next()?;
+    let message = path.next().filter(|part| !part.is_empty());
+    if path.next().is_some() || (guild != "@me" && mimicord::model::sf(guild) == 0)
+        || mimicord::model::sf(channel) == 0 || message.is_some_and(|id| mimicord::model::sf(id) == 0)
+    {
+        return None;
+    }
+    Some(mimicord::client::ChannelLink {
+        guild: Some(guild.to_owned()),
+        channel: channel.to_owned(),
+        message: message.map(str::to_owned),
+    })
+}
+
+fn channel_link_id() -> egui::Id {
+    egui::Id::NULL.with("open_mimicord_channel")
+}
+
+pub fn open_chat_link(ui: &Ui, target: &str) {
+    if let Some(link) = channel_link(target) {
+        ui.data_mut(|data| data.insert_temp(channel_link_id(), link));
+    } else {
+        open(ui, target);
+    }
+}
+
+pub fn open_channel_mention(ui: &Ui, channel: &str) {
+    let link = mimicord::client::ChannelLink { guild: None, channel: channel.to_owned(), message: None };
+    ui.data_mut(|data| data.insert_temp(channel_link_id(), link));
+}
+
+pub fn take_channel_link(ctx: &egui::Context) -> Option<mimicord::client::ChannelLink> {
+    ctx.data_mut(|data| data.remove_temp(channel_link_id()))
 }
 
 fn web_link(url: &str) -> bool {
@@ -559,9 +628,9 @@ pub fn reactions(ui: &mut Ui, images: &mut Images, look: Look, list: &[Reaction]
                         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                         let img = match &r.emoji.id {
                             Some(id) => {
-                                let ext = if r.emoji.animated { "gif" } else { "webp" };
+                                let url = crate::emoji::custom_url(id, r.emoji.animated);
                                 images
-                                    .media(&format!("{CDN}/emojis/{id}.{ext}?size=48"), r.emoji.animated && look.animate)
+                                    .media(&url, r.emoji.animated && look.animate)
                                     .filter(|_| look.images)
                             }
                             None => crate::emoji::twemoji_url(&name).and_then(|u| images.media(&u, false)).filter(|_| look.images),

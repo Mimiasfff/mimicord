@@ -104,10 +104,8 @@ impl App {
     fn on_event(&mut self, ev: AppEvent) -> bool {
         let sel = self.selection();
         let dirty = self.client.on_event(ev);
-        // The terminal client has no toasts or sounds; don't let them pile up.
-        self.client.notifications.clear();
-        self.client.alerts.clear();
-        if let Some(text) = self.client.restore_input.take()
+        if let Some((channel, text)) = self.client.restore_input.take()
+            && self.client.open.as_deref() == Some(channel.as_str())
             && self.input.is_empty()
         {
             self.cursor = text.chars().count();

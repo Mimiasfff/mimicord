@@ -2,7 +2,7 @@
 //! events and runs REST requests in the background.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel}, watch};
 
+use crate::bot_form::BotForm;
 use crate::http::{FavoriteGif, Http};
+use crate::group_dm::{GroupAction, GroupUpdate};
 use crate::model::{Message, User};
 
 /// A small avatar image URL for a user (their avatar, or Discord's default).
@@ -55,17 +57,41 @@ impl Upload {
     }
 }
 
+struct ButtonContext {
+    channel: String,
+    message: String,
+    application: String,
+    interaction_id: Option<String>,
+    created: Instant,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ChannelLink {
+    pub guild: Option<String>,
+    pub channel: String,
+    pub message: Option<String>,
+}
+
 pub enum AppEvent {
+    LinkedChannel { link: ChannelLink, result: Result<Value, String> },
+    LinkedHistory { channel: String, message: String, result: Result<Vec<Message>, String> },
     Dispatch { t: String, d: Value },
     Conn(String),
     Fatal(String),
     History { channel_id: String, older: bool, result: Result<Vec<Message>, String> },
-    Sent { content: String, result: Result<Message, String> },
+    Sent { channel_id: String, content: String, result: Result<Message, String> },
     Gifs(Result<Vec<FavoriteGif>, String>),
     /// A fetched user profile: the /profile JSON plus the saved note.
     Profile { user_id: String, result: Result<(Value, Option<String>), String> },
     /// A background action (edit, delete, react) failed; show the reason.
     ActionFailed(String),
+    MessageButton { message_id: String, custom_id: String, error: Option<String> },
+    BotFormSubmitted { retry: Option<Box<BotForm>>, error: Option<String> },
+    AccountStatusLoaded(String),
+    ServerTagChoices(Result<Vec<crate::model::ServerTagChoice>, String>),
+    ServerTagChanged(Result<Value, String>),
+    GroupChanged(Result<GroupUpdate, String>),
+    AccountStatusSaved { revision: u64, status: String, result: Result<(), String> },
 }
 
 /// A message the UI should notify about (DM or mention while unfocused).
@@ -162,14 +188,16 @@ pub struct Client {
     pub status: String,
     /// Connection state text, e.g. "Connected".
     pub conn: String,
-    /// Text of a message that failed to send, for the UI to put back.
-    pub restore_input: Option<String>,
+    /// Channel and text of a message that failed to send.
+    pub restore_input: Option<(String, String)>,
     /// Outgoing gateway payloads (status, member list subscriptions).
     cmds: UnboundedSender<Value>,
     presence: watch::Sender<Value>,
     pub bot: bool,
     /// Our own status: "online", "idle", "dnd" or "invisible".
     pub my_status: String,
+    status_revision: Arc<std::sync::atomic::AtomicU64>,
+    status_write: Arc<tokio::sync::Mutex<()>>,
     /// Our own custom status text (None = cleared).
     pub my_custom_status: Option<String>,
     /// Saved GIFs, once loaded.
@@ -180,10 +208,39 @@ pub struct Client {
     last_typing: Option<Instant>,
     /// Notifications raised this frame, drained by the UI.
     pub notifications: Vec<Notification>,
-    /// Sound alerts raised this frame, drained by the UI.
     pub alerts: Vec<Alert>,
     /// True while the app window has focus (suppresses notifications and unread).
     pub focused: bool,
+    pending_buttons: HashSet<(String, String)>,
+    button_contexts: HashMap<String, ButtonContext>,
+    pub bot_form: Option<BotForm>,
+    pub resolved_link: Option<ChannelLink>,
+    pub failed_message_link: Option<(String, String)>,
+    pub server_tag_choices: Option<Result<Vec<crate::model::ServerTagChoice>, String>>,
+    pub server_tags_loading: bool,
+    pub server_tag_saving: bool,
+    pub server_tag_feedback: Option<String>,
+    pub group_busy: bool,
+    pub group_feedback: Option<String>,
+    pub created_group: Option<String>,
+    pub left_group: Option<String>,
+}
+
+fn interaction_event_nonce(event: &Value) -> Option<String> {
+    event["nonce"].as_str().map(str::to_owned)
+        .or_else(|| event["nonce"].as_u64().map(|nonce| nonce.to_string()))
+}
+
+fn interaction_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let clock = millis.saturating_sub(1_420_070_400_000) << 22;
+    let previous = PREVIOUS.fetch_max(clock, Ordering::Relaxed);
+    let nonce = if previous < clock { clock } else { PREVIOUS.fetch_add(1, Ordering::Relaxed) + 1 };
+    nonce.to_string()
 }
 
 fn presence_payload(status: &str, custom: Option<&str>) -> Value {
@@ -200,7 +257,19 @@ impl Client {
         let http = Http::new(&token, bot)?;
         let (cmds, cmd_rx) = unbounded_channel();
         let (presence, presence_rx) = watch::channel(presence_payload("online", None));
-        rt.spawn(crate::gateway::run(token, bot, tx.clone(), cmd_rx, presence_rx));
+        let status_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (startup_status, startup_revision, startup_http, startup_tx) =
+            (presence.clone(), status_revision.clone(), http.clone(), tx.clone());
+        rt.spawn(async move {
+            if !bot
+                && let Ok(Ok(Some(status))) = tokio::time::timeout(Duration::from_secs(3), startup_http.read_account_status()).await
+                && startup_revision.load(std::sync::atomic::Ordering::Relaxed) == 0
+            {
+                startup_status.send_replace(presence_payload(&status, None));
+                startup_tx.send(AppEvent::AccountStatusLoaded(status));
+            }
+            crate::gateway::run(token, bot, startup_tx, cmd_rx, presence_rx).await;
+        });
         Ok(Self {
             store: Store::default(),
             http,
@@ -216,6 +285,8 @@ impl Client {
             presence,
             bot,
             my_status: "online".into(),
+            status_revision,
+            status_write: Arc::new(tokio::sync::Mutex::new(())),
             my_custom_status: None,
             gifs: None,
             gifs_loading: false,
@@ -224,16 +295,155 @@ impl Client {
             notifications: Vec::new(),
             alerts: Vec::new(),
             focused: true,
+            pending_buttons: HashSet::new(),
+            button_contexts: HashMap::new(),
+            bot_form: None,
+            resolved_link: None,
+            failed_message_link: None,
+            server_tag_choices: None,
+            server_tags_loading: false,
+            server_tag_saving: false,
+            server_tag_feedback: None,
+            group_busy: false,
+            group_feedback: None,
+            created_group: None,
+            left_group: None,
         })
     }
 
     /// Sets our online status for everyone else (online / idle / dnd / invisible).
     pub fn set_status(&mut self, status: &str) {
-        self.my_status = status.to_string();
+        use std::sync::atomic::Ordering;
+        if !crate::http::valid_status(status) { return; }
+        self.my_status = status.to_owned();
         self.send_presence();
+        if self.bot { return; }
+
+        let revision = self.status_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let (latest, serial, http, tx, status) =
+            (self.status_revision.clone(), self.status_write.clone(), self.http.clone(), self.tx.clone(), status.to_owned());
+        self.status = "Syncing status with Discord…".into();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _lock = serial.lock().await;
+            if latest.load(Ordering::Relaxed) != revision || tx.is_closed() { return; }
+            let result = http.write_account_status(&status).await.map_err(|error| error.to_string());
+            tx.send(AppEvent::AccountStatusSaved { revision, status, result });
+        });
     }
 
     /// Sets (or clears, with an empty string) our custom status text.
+    pub fn fetch_server_tag_choices(&mut self) {
+        if self.bot || self.server_tags_loading { return; }
+        self.server_tags_loading = true;
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.server_tag_choices().await.map_err(|error| error.to_string());
+            tx.send(AppEvent::ServerTagChoices(result));
+        });
+    }
+
+    pub fn change_server_tag(&mut self, guild: Option<String>) {
+        if self.bot || self.server_tag_saving { return; }
+        if let Some(guild) = guild.as_deref() {
+            let allowed = self.server_tag_choices.as_ref().and_then(|result| result.as_ref().ok())
+                .is_some_and(|choices| choices.iter().any(|choice| choice.id == guild));
+            if !allowed { return; }
+        }
+        self.server_tag_saving = true;
+        self.server_tag_feedback = None;
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.set_server_identity(guild.as_deref()).await.map_err(|error| error.to_string());
+            tx.send(AppEvent::ServerTagChanged(result));
+        });
+    }
+
+    pub fn change_group(&mut self, action: GroupAction) -> bool {
+        if self.bot || self.group_busy { return false; }
+        if let Err(error) = self.validate_group_action(&action) {
+            self.group_feedback = Some(error.to_owned());
+            return false;
+        }
+        self.group_feedback = None;
+        self.group_busy = true;
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.group_dm(action).await.map_err(|error| error.to_string());
+            tx.send(AppEvent::GroupChanged(result));
+        });
+        true
+    }
+
+    fn validate_group_action(&self, action: &GroupAction) -> Result<(), &'static str> {
+        let me = self.store.my_id().ok_or("Connect to Discord before changing a group.")?;
+        if let GroupAction::Create(recipients) = action {
+            let unique = recipients.iter().collect::<HashSet<_>>();
+            if !(2..=9).contains(&unique.len()) || unique.len() != recipients.len()
+                || recipients.iter().any(|id| crate::model::sf(id) == 0 || id == me || !self.store.friends.contains(id))
+            {
+                return Err("Choose 2 to 9 different friends.");
+            }
+            return Ok(());
+        }
+        let group = action.channel().filter(|id| crate::model::sf(id) != 0)
+            .and_then(|id| self.store.group_dm(id)).ok_or("That group is no longer available.")?;
+        if matches!(action, GroupAction::Leave(_)) { return Ok(()); }
+        if group.managed || group.application_id.is_some() {
+            return Err("This group is managed by a Discord application.");
+        }
+        let has_recipient = |user: &str| {
+            group.recipient_ids.iter().any(|id| id == user) || group.recipients.iter().any(|entry| entry.id == user)
+        };
+        match action {
+            GroupAction::Rename { name, .. } if name.trim().is_empty()
+                || name.chars().count() > 100 || name.chars().any(char::is_control) =>
+                Err("Enter a group name with 1 to 100 characters."),
+            GroupAction::Add { user, .. } => {
+                if crate::model::sf(user) == 0 || user == me || has_recipient(user) || !self.store.friends.contains(user) {
+                    return Err("Choose a friend who isn't already in the group.");
+                }
+                let count = group.recipient_ids.iter().map(String::as_str)
+                    .chain(group.recipients.iter().map(|recipient| recipient.id.as_str()))
+                    .filter(|id| *id != me).collect::<HashSet<_>>().len();
+                if count >= 9 { return Err("This group already has 10 participants."); }
+                Ok(())
+            }
+            GroupAction::Remove { user, .. } if group.owner_id.as_deref() != Some(me)
+                || crate::model::sf(user) == 0 || user == me || !has_recipient(user) =>
+                Err("Only the group owner can remove another participant."),
+            _ => Ok(()),
+        }
+    }
+
+    fn apply_group_update(&mut self, result: GroupUpdate) -> &'static str {
+        match result {
+            GroupUpdate::Created(channel) => {
+                if channel["type"].as_u64() == Some(u64::from(crate::model::kind::GROUP_DM)) && self.store.upsert_channel(&channel) {
+                    self.created_group = channel["id"].as_str().map(str::to_owned);
+                    "Group created."
+                } else {
+                    "Discord did not return a group conversation."
+                }
+            }
+            GroupUpdate::Edited(channel) => {
+                self.store.upsert_channel(&channel);
+                "Group settings saved."
+            }
+            GroupUpdate::Recipient { channel, user, added } => {
+                let profile = self.store.profiles.get(&user).cloned();
+                self.store.update_group_recipient(&channel, &user, profile, added);
+                if added { "Friend added to the group." } else { "Participant removed." }
+            }
+            GroupUpdate::Left(channel) => {
+                self.store.remove_channel(&json!({ "id": channel }));
+                if self.open.as_deref() == Some(channel.as_str()) { self.open = None; }
+                self.left_group = Some(channel);
+                "You left the group."
+            }
+        }
+    }
+
     pub fn set_custom_status(&mut self, text: &str) {
         let text = text.trim();
         let previous = self.my_custom_status.take();
@@ -364,7 +574,7 @@ impl Client {
                 Ok(loaded) => http.send_files(&cid, &content, &loaded, reply_to.as_deref()).await.map_err(|e| e.to_string()),
                 Err(error) => Err(error),
             };
-            tx.send(AppEvent::Sent { content, result });
+            tx.send(AppEvent::Sent { channel_id: cid, content, result });
         });
         true
     }
@@ -394,7 +604,7 @@ impl Client {
                 }
                 true
             }
-            AppEvent::Sent { content, result } => {
+            AppEvent::Sent { channel_id, content, result } => {
                 match result {
                     Ok(m) => {
                         self.status.clear();
@@ -402,7 +612,7 @@ impl Client {
                     }
                     Err(e) => {
                         self.status = format!("Send failed: {e}");
-                        self.restore_input = Some(content);
+                        self.restore_input = Some((channel_id, content));
                     }
                 }
                 true
@@ -429,6 +639,108 @@ impl Client {
                 }
                 true
             }
+            AppEvent::MessageButton { message_id, custom_id, error } => {
+                self.pending_buttons.remove(&(message_id, custom_id));
+                if error.is_none() && self.status != "Sending bot action…" {
+                    return true;
+                }
+                self.status = error.map_or_else(
+                    || "Sent bot action.".to_owned(),
+                    |error| format!("Bot action failed: {error}"),
+                );
+                true
+            }
+            AppEvent::BotFormSubmitted { retry, error } => {
+                if let Some(form) = retry && self.open.as_deref() == Some(form.channel.as_str()) {
+                    self.bot_form = Some(*form);
+                }
+                self.status = error.map_or_else(
+                    || "Sent bot form.".to_owned(),
+                    |error| format!("Bot form failed to submit. {error}"),
+                );
+                true
+            }
+            AppEvent::LinkedChannel { link, result } => {
+                match result {
+                    Ok(data) => {
+                        let id = data["id"].as_str();
+                        let guild = data["guild_id"].as_str().unwrap_or(DM_ID);
+                        if id == Some(link.channel.as_str())
+                            && link.guild.as_deref().is_none_or(|expected| expected == guild)
+                            && self.store.upsert_channel(&data)
+                            && self.linked_guild(&link).is_some()
+                        {
+                            self.resolved_link = Some(link);
+                        } else {
+                            self.status = "This link does not point to an available chat channel.".into();
+                        }
+                    }
+                    Err(error) => self.status = format!("Could not open linked channel: {error}"),
+                }
+                true
+            }
+            AppEvent::LinkedHistory { channel, message, result } => {
+                self.loading.remove(&channel);
+                match result {
+                    Ok(messages) if messages.iter().any(|item| item.id == message) => {
+                        self.store.add_history(&channel, messages, false);
+                        self.status.clear();
+                    }
+                    Ok(_) => {
+                        self.status = "This linked message is unavailable.".into();
+                        self.failed_message_link = Some((channel, message));
+                    }
+                    Err(error) => {
+                        self.status = format!("Could not load the linked message: {error}");
+                        self.failed_message_link = Some((channel, message));
+                    }
+                }
+                true
+            }
+            AppEvent::GroupChanged(result) => {
+                self.group_busy = false;
+                self.group_feedback = Some(match result {
+                    Ok(update) => self.apply_group_update(update).into(),
+                    Err(error) => format!("Couldn't update the group: {error}"),
+                });
+                true
+            }
+            AppEvent::ServerTagChoices(result) => {
+                self.server_tags_loading = false;
+                self.server_tag_choices = Some(result);
+                true
+            }
+            AppEvent::ServerTagChanged(result) => {
+                self.server_tag_saving = false;
+                self.server_tag_feedback = Some(match result {
+                    Ok(user) => {
+                        self.store.on_current_user_update(&user);
+                        "Server tag saved.".into()
+                    }
+                    Err(error) => format!("Couldn't save server tag: {error}"),
+                });
+                true
+            }
+            AppEvent::AccountStatusLoaded(value) => {
+                if self.status_revision.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    self.my_status = value;
+                    self.send_presence();
+                }
+                true
+            }
+            AppEvent::AccountStatusSaved { revision, status, result } => {
+                if self.status_revision.load(std::sync::atomic::Ordering::Relaxed) != revision {
+                    return false;
+                }
+                let label = match status.as_str() {
+                    "online" => "Online", "idle" => "Idle", "dnd" => "Do Not Disturb", _ => "Invisible",
+                };
+                self.status = match result {
+                    Ok(()) => format!("{label} saved to your Discord account."),
+                    Err(error) => format!("Couldn't save {label} to your Discord account: {error}"),
+                };
+                true
+            }
             AppEvent::ActionFailed(msg) => {
                 self.status = msg;
                 true
@@ -450,7 +762,7 @@ impl Client {
     /// The server a channel belongs to, or the DM person/group it is.
     fn source_of(&self, cid: &str, author_id: &str) -> Source {
         if let Some(dm) = self.store.guilds.first().filter(|g| g.id == DM_ID).and_then(|g| g.channels.iter().find(|c| c.id == cid)) {
-            return if dm.recipients.len() + dm.recipient_ids.len() > 1 {
+            return if dm.kind == crate::model::kind::GROUP_DM {
                 Source::Group(cid.to_string())
             } else {
                 Source::User(self.store.dm_user(dm).unwrap_or(author_id).to_string())
@@ -482,6 +794,8 @@ impl Client {
         match t {
             "READY" => {
                 self.store.on_ready(&d);
+                self.button_contexts.clear();
+                self.bot_form = None;
                 let name = self.store.me.as_ref().map(|u| u.display().to_string()).unwrap_or_default();
                 self.status = format!("Logged in as {name}");
                 if let Some(c) = self.open.clone() {
@@ -489,6 +803,24 @@ impl Client {
                 }
                 self.set_own_presence();
                 self.subscribe_members();
+                true
+            }
+            "INTERACTION_CREATE" => {
+                if let Some(nonce) = interaction_event_nonce(&d)
+                    && let Some(context) = self.button_contexts.get_mut(&nonce)
+                {
+                    context.interaction_id = d["id"].as_str().map(str::to_owned);
+                }
+                false
+            }
+            "INTERACTION_MODAL_CREATE" | "INTERACTION_IFRAME_MODAL_CREATE" => {
+                self.receive_bot_form(&d, t == "INTERACTION_IFRAME_MODAL_CREATE")
+            }
+            "INTERACTION_FAILURE" => {
+                if self.match_interaction(&d).is_none() {
+                    return false;
+                }
+                self.status = "The bot could not complete this action. Use Open message in Discord to retry there.".into();
                 true
             }
             "PRESENCE_UPDATE" => self.store.on_presence(&d),
@@ -506,7 +838,14 @@ impl Client {
             "GUILD_EMOJIS_UPDATE" | "GUILD_STICKERS_UPDATE" => self.store.on_guild_expressions(&d),
             "USER_UPDATE" => self.store.on_current_user_update(&d),
             "GUILD_DELETE" => self.store.on_guild_delete(&d),
-            "CHANNEL_CREATE" | "CHANNEL_UPDATE" => self.store.upsert_channel(&d),
+            "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => self.store.upsert_channel(&d),
+            "CHANNEL_RECIPIENT_ADD" | "CHANNEL_RECIPIENT_REMOVE" => {
+                let Some(channel) = d["channel_id"].as_str() else { return false };
+                let Some(user) = d["user"]["id"].as_str().or_else(|| d["user_id"].as_str()) else { return false };
+                let profile = serde_json::from_value(d["user"].clone()).ok();
+                self.store.update_group_recipient(channel, user, profile, t == "CHANNEL_RECIPIENT_ADD")
+            }
+            "THREAD_DELETE" => self.store.remove_channel(&d),
             "CHANNEL_DELETE" => self.store.remove_channel(&d),
             "MESSAGE_CREATE" => {
                 let Ok(m) = Message::deserialize(&d) else { return false };
@@ -587,6 +926,36 @@ impl Client {
         });
     }
 
+    pub fn linked_guild(&self, link: &ChannelLink) -> Option<&str> {
+        self.store.guilds.iter().find(|guild| {
+            link.guild.as_deref().is_none_or(|expected| expected == guild.id)
+                && guild.channels.iter().any(|channel| channel.id == link.channel && !channel.is_obfuscated())
+        }).map(|guild| guild.id.as_str())
+    }
+
+    pub fn fetch_linked_channel(&mut self, link: ChannelLink) {
+        if crate::model::sf(&link.channel) == 0 { return; }
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        self.status = "Opening linked channel…".into();
+        self.rt.spawn(async move {
+            let result = http.linked_channel(&link.channel).await.map_err(|error| error.to_string());
+            tx.send(AppEvent::LinkedChannel { link, result });
+        });
+    }
+
+    pub fn fetch_linked_message(&mut self, channel: String, message: String) {
+        if crate::model::sf(&channel) == 0 || crate::model::sf(&message) == 0
+            || !self.loading.insert(channel.clone()) { return; }
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        self.status = "Finding linked message…".into();
+        self.rt.spawn(async move {
+            let result = http.messages_around(&channel, &message).await.map_err(|error| error.to_string());
+            tx.send(AppEvent::LinkedHistory { channel, message, result });
+        });
+    }
+
     pub fn fetch_older(&mut self) {
         if let Some(c) = self.open.clone() {
             self.fetch_history(&c, true);
@@ -594,6 +963,9 @@ impl Client {
     }
 
     pub fn open_channel(&mut self, id: &str) {
+        if self.open.as_deref() != Some(id) {
+            self.bot_form = None;
+        }
         self.store.unread.remove(id);
         self.store.mentioned.remove(id);
         self.status.clear();
@@ -630,7 +1002,7 @@ impl Client {
         let (http, tx) = (self.http.clone(), self.tx.clone());
         self.rt.spawn(async move {
             let result = http.send_message(&cid, &content, reply_to.as_deref()).await.map_err(|e| e.to_string());
-            tx.send(AppEvent::Sent { content, result });
+            tx.send(AppEvent::Sent { channel_id: cid, content, result });
         });
         true
     }
@@ -645,7 +1017,7 @@ impl Client {
         let (http, tx) = (self.http.clone(), self.tx.clone());
         self.rt.spawn(async move {
             let result = http.send_sticker(&cid, &sticker_id).await.map_err(|e| e.to_string());
-            tx.send(AppEvent::Sent { content: String::new(), result });
+            tx.send(AppEvent::Sent { channel_id: cid, content: String::new(), result });
         });
         true
     }
@@ -680,6 +1052,140 @@ impl Client {
         });
     }
 
+    /// Sends an enabled action button belonging to a message currently open in the client.
+    pub fn press_message_button(&mut self, channel_id: &str, message_id: &str, custom_id: &str) {
+        self.use_message_component(channel_id, message_id, 2, custom_id, Vec::new());
+    }
+
+    pub fn use_message_component(&mut self, channel_id: &str, message_id: &str, kind: u8, custom_id: &str, values: Vec<String>) {
+        if self.bot {
+            self.status = "Sign in with a personal account to use message actions.".into();
+            return;
+        }
+        let Some(session) = self.store.session_id.as_deref().filter(|_| !self.bot && self.is_connected()) else {
+            self.status = "Reconnect to Discord before using bot actions.".into();
+            return;
+        };
+        if self.open.as_deref() != Some(channel_id) {
+            return;
+        }
+        let Some(message) = self.store.messages.get(channel_id)
+            .and_then(|messages| messages.iter().find(|message| message.id == message_id))
+                        .filter(|message| message.action_component(kind, custom_id)
+                .is_some_and(|component| component.accepts_values(&values)))
+        else {
+            self.status = "This bot action is no longer available.".into();
+            return;
+        };
+        let Some(application) = message.button_application_id() else {
+            self.status = "Discord did not include an application or author for this action.".into();
+            return;
+        };
+        let active = (message_id.to_owned(), custom_id.to_owned());
+        if !self.pending_buttons.insert(active.clone()) {
+            return;
+        }
+        let guild = message.guild_id.as_deref().or_else(|| self.store.guilds.iter().find(|guild| {
+            guild.id != DM_ID && guild.channels.iter().any(|channel| channel.id == channel_id)
+        }).map(|guild| guild.id.as_str()));
+        self.button_contexts.retain(|_, context| context.created.elapsed() < Duration::from_secs(120));
+        if self.button_contexts.len() >= 64
+            && let Some(oldest) = self.button_contexts.iter().min_by_key(|(_, context)| context.created)
+                .map(|(nonce, _)| nonce.clone())
+        {
+            self.button_contexts.remove(&oldest);
+        }
+        let nonce = interaction_nonce();
+        self.button_contexts.insert(nonce.clone(), ButtonContext {
+            channel: channel_id.to_owned(),
+            message: message_id.to_owned(),
+            application: application.to_owned(),
+            interaction_id: None,
+            created: Instant::now(),
+        });
+        let mut payload = json!({
+            "type": 3,
+            "application_id": application,
+            "channel_id": channel_id,
+            "message_id": message_id,
+            "message_flags": message.flags,
+            "session_id": session,
+            "nonce": nonce,
+            "data": { "component_type": kind, "custom_id": custom_id }
+        });
+        if kind != 2 {
+            payload["data"]["values"] = json!(values);
+        }
+        if let Some(guild) = guild {
+            payload["guild_id"] = json!(guild);
+        }
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        self.status = "Sending bot action…".into();
+        self.rt.spawn(async move {
+            let error = http.send_interaction(&payload).await.err().map(|error| error.to_string());
+            tx.send(AppEvent::MessageButton { message_id: active.0, custom_id: active.1, error });
+        });
+    }
+
+    fn match_interaction(&self, event: &Value) -> Option<&ButtonContext> {
+        interaction_event_nonce(event).and_then(|nonce| self.button_contexts.get(&nonce))
+            .or_else(|| {
+                let id = event["id"].as_str()?;
+                self.button_contexts.values().find(|context| context.interaction_id.as_deref() == Some(id))
+            })
+            .filter(|context| context.created.elapsed() < Duration::from_secs(120))
+    }
+
+    fn receive_bot_form(&mut self, event: &Value, web_form: bool) -> bool {
+        let Some(context) = self.match_interaction(event) else { return false };
+        if self.open.as_deref() != Some(context.channel.as_str())
+            || event["application"]["id"].as_str() != Some(context.application.as_str())
+        {
+            return false;
+        }
+        let form = (!web_form).then(|| {
+            BotForm::from_event(event, &context.channel, &context.application, &context.message)
+        }).flatten();
+        if form.is_none() {
+            self.status = "This bot form needs Discord. Use Open message in Discord on the original message.".into();
+        }
+        self.bot_form = form;
+        true
+    }
+
+    pub fn submit_bot_form(&mut self) {
+        let Some(session) = self.store.session_id.as_deref().filter(|_| self.is_connected()) else {
+            self.status = "Reconnect to Discord before submitting the form.".into();
+            return;
+        };
+        if !self.bot_form.as_ref().is_some_and(BotForm::is_valid) {
+            return;
+        }
+        let form = Box::new(self.bot_form.take().expect("validated above"));
+        let mut payload = json!({
+            "type": 5,
+            "application_id": form.application,
+            "channel_id": form.channel,
+            "session_id": session,
+            "nonce": interaction_nonce(),
+            "data": form.response(),
+        });
+        if let Some(guild) = self.store.guilds.iter().find(|guild| {
+            guild.id != DM_ID && guild.channels.iter().any(|channel| channel.id == form.channel)
+        }) {
+            payload["guild_id"] = json!(guild.id);
+        }
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        self.status = "Submitting bot form…".into();
+        self.rt.spawn(async move {
+            let error = http.send_interaction(&payload).await.err().map(|error| error.to_string());
+            let retry = error.as_ref().map(|_| form);
+            tx.send(AppEvent::BotFormSubmitted { retry, error });
+        });
+    }
+
     /// Tells Discord we're typing, at most once every 8 seconds.
     pub fn typing(&mut self) {
         if self.last_typing.is_some_and(|t| t.elapsed() < Duration::from_secs(8)) {
@@ -691,5 +1197,63 @@ impl Client {
         self.rt.spawn(async move {
             let _ = http.typing(&cid).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+
+    #[test]
+    fn ticket_created_as_a_private_thread_can_be_resolved_from_a_link() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (tx, _rx) = channel(None);
+        let mut client = Client::start("test-token".into(), false, tx, runtime.handle().clone()).unwrap();
+        client.store.on_ready(&json!({"guilds":[{"id":"100","name":"Support","channels":[]}]}));
+        let link = ChannelLink { guild: Some("100".into()), channel: "304".into(), message: None };
+        assert!(client.linked_guild(&link).is_none());
+        client.on_event(AppEvent::LinkedChannel {
+            link: link.clone(),
+            result: Ok(json!({"id":"304","guild_id":"100","type":12,"name":"ticket-304"})),
+        });
+        assert_eq!(client.linked_guild(&link), Some("100"));
+        assert!(client.resolved_link.take().is_some_and(|target| target == link));
+    }
+
+    #[test]
+    fn only_a_form_from_the_clicked_app_in_the_current_channel_opens() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (tx, _) = channel(None);
+        // The test drives gateway events directly without polling the runtime.
+        let mut client = Client::start("test-token".into(), false, tx, runtime.handle().clone()).unwrap();
+        client.conn = "Connected".into();
+        client.store.on_ready(&json!({
+            "session_id":"session",
+            "user":{"id":"100","username":"Tester"},
+            "private_channels":[{"id":"200","type":1,"recipients":[{"id":"300","username":"Bot"}]}]
+        }));
+        client.open = Some("200".into());
+        let message = serde_json::from_value(json!({
+            "id":"400","channel_id":"200","author":{"id":"300","bot":true},
+            "components":[{"type":1,"components":[{"type":2,"style":1,"custom_id":"start"}]}]
+        })).unwrap();
+        client.store.add_history("200", vec![message], false);
+
+        let mut form = json!({
+            "id":"500","application":{"id":"300"},"title":"Test form","custom_id":"form",
+            "components":[{"type":18,"label":"Name","component":{"type":4,"custom_id":"name"}}]
+        });
+        assert!(!client.on_dispatch("INTERACTION_MODAL_CREATE", form.clone()));
+        client.press_message_button("200", "400", "start");
+        let nonce = client.button_contexts.keys().next().unwrap().to_owned();
+        client.on_dispatch("INTERACTION_CREATE", json!({"id":"500", "nonce":nonce}));
+        form["application"]["id"] = json!("999");
+        assert!(!client.on_dispatch("INTERACTION_MODAL_CREATE", form.clone()));
+        form["application"]["id"] = json!("300");
+        assert!(client.on_dispatch("INTERACTION_MODAL_CREATE", form));
+        let current = client.bot_form.as_ref().unwrap();
+        assert_eq!(current.title, "Test form");
+        assert_eq!(current.channel, "200");
+        assert_eq!(current.message, "400");
     }
 }

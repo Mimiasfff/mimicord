@@ -12,6 +12,8 @@ redraws when something changes.
 > client breaks Discord's Terms of Service, and Discord can ban the account.
 > You take that risk yourself. A bot token avoids it.
 
+Follow the [Mimicord roadmap](https://github.com/Mimiasfff/mimicord/issues/7) for desktop changes and testing status.
+
 ## Sign in
 
 For a bot account you administer, create a bot in the Discord Developer Portal

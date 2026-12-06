@@ -112,6 +112,124 @@ impl Http {
     }
 
     /// Up to 50 messages, newest first. `before` loads older pages.
+    pub async fn group_dm(&self, action: crate::group_dm::GroupAction) -> Result<crate::group_dm::GroupUpdate> {
+        use crate::group_dm::{GroupAction, GroupUpdate, icon_data};
+
+        match action {
+            GroupAction::Create(recipients) => {
+                let response = self.send(self.client.post(format!("{API}/users/@me/channels"))
+                    .json(&json!({ "recipients": recipients }))).await?;
+                Ok(GroupUpdate::Created(response.json().await?))
+            }
+            GroupAction::Rename { channel, name } => {
+                let response = self.send(self.client.patch(format!("{API}/channels/{channel}"))
+                    .json(&json!({ "name": name }))).await?;
+                Ok(GroupUpdate::Edited(response.json().await?))
+            }
+            GroupAction::Icon { channel, file } => {
+                let icon = match file {
+                    Some(path) => Some(tokio::task::spawn_blocking(move || icon_data(&path)).await??),
+                    None => None,
+                };
+                let response = self.send(self.client.patch(format!("{API}/channels/{channel}"))
+                    .json(&json!({ "icon": icon }))).await?;
+                Ok(GroupUpdate::Edited(response.json().await?))
+            }
+            GroupAction::Add { channel, user } => {
+                self.send(self.client.put(format!("{API}/channels/{channel}/recipients/{user}"))
+                    .json(&json!({}))).await?;
+                Ok(GroupUpdate::Recipient { channel, user, added: true })
+            }
+            GroupAction::Remove { channel, user } => {
+                self.send(self.client.delete(format!("{API}/channels/{channel}/recipients/{user}"))).await?;
+                Ok(GroupUpdate::Recipient { channel, user, added: false })
+            }
+            GroupAction::Leave(channel) => {
+                self.send(self.client.delete(format!("{API}/channels/{channel}"))).await?;
+                Ok(GroupUpdate::Left(channel))
+            }
+        }
+    }
+
+    pub async fn server_tag_choices(&self) -> Result<Vec<crate::model::ServerTagChoice>> {
+        use futures_util::{StreamExt, stream};
+
+        let guilds: Vec<Value> = self.send(self.client.get(format!("{API}/users/@me/guilds?limit=200")))
+            .await?.json().await?;
+        let eligible: Vec<_> = guilds.into_iter().filter_map(|guild| {
+            let id = guild["id"].as_str().filter(|id| crate::model::sf(id) != 0)?;
+            let flags = guild["features"].as_array()?;
+            flags.iter().any(|f| matches!(f.as_str(), Some("GUILD_TAGS" | "CLAN"))).then(|| {
+                (id.to_owned(), guild["name"].as_str().unwrap_or("Server").to_owned())
+            })
+        }).collect();
+        let mut choices: Vec<_> = stream::iter(eligible.into_iter().map(|(id, name)| async move {
+            let tag = match self.send(self.client.get(format!("{API}/guilds/{id}/profile"))).await {
+                Ok(response) => response.json::<Value>().await.ok().and_then(|profile| {
+                    profile["tag"].as_str().filter(|tag| !tag.is_empty() && tag.chars().count() <= 4)
+                        .map(str::to_owned)
+                }),
+                Err(_) => None,
+            };
+            crate::model::ServerTagChoice { id, name, tag }
+        })).buffer_unordered(4).collect().await;
+        choices.sort_by_key(|choice| choice.name.to_lowercase());
+        Ok(choices)
+    }
+
+    pub async fn set_server_identity(&self, guild: Option<&str>) -> Result<Value> {
+        let body = if let Some(id) = guild {
+            if crate::model::sf(id) == 0 { bail!("Unknown server"); }
+            json!({ "identity_enabled": true, "identity_guild_id": id })
+        } else {
+            json!({ "identity_enabled": false })
+        };
+        Ok(self.send(self.client.put(format!("{API}/users/@me/clan")).json(&body)).await?.json().await?)
+    }
+
+    async fn preloaded_settings(&self) -> Result<Vec<u8>> {
+        use base64::Engine;
+        let reply: Value = self.send(self.client.get(format!("{API}/users/@me/settings-proto/1"))).await?.json().await?;
+        let value = reply["settings"].as_str().ok_or_else(|| anyhow::anyhow!("Discord did not provide account settings"))?;
+        Ok(base64::engine::general_purpose::STANDARD.decode(value)?)
+    }
+
+    pub async fn read_account_status(&self) -> Result<Option<String>> {
+        let settings = self.preloaded_settings().await?;
+        let field = settings_status(&settings).and_then(|(_, status)| status)
+            .and_then(|status| message_bytes(status, 1).flatten())
+            .and_then(|wrapper| message_bytes(wrapper, 1).flatten())
+            .and_then(|status| std::str::from_utf8(status).ok());
+        Ok(field.filter(|status| valid_status(status)).map(str::to_owned))
+    }
+
+    pub async fn write_account_status(&self, status: &str) -> Result<()> {
+        use base64::Engine;
+        if !valid_status(status) { bail!("Unknown Discord status"); }
+        // The API replaces an entire top-level section. Read it first, preserve
+        // fields we do not own, then require the exact version that was read.
+        let proto = self.preloaded_settings().await?;
+        let (version, current) = settings_status(&proto).ok_or_else(|| anyhow::anyhow!("Could not read the Discord settings version"))?;
+        let encoded = status_patch(current.unwrap_or_default(), status)
+            .ok_or_else(|| anyhow::anyhow!("Could not preserve the existing Discord status settings"))?;
+        let mut request = json!({ "settings": base64::engine::general_purpose::STANDARD.encode(encoded) });
+        request["required_data_version"] = json!(version);
+        let reply: Value = self.send(self.client.patch(format!("{API}/users/@me/settings-proto/1")).json(&request)).await?.json().await?;
+        if reply["out_of_date"].as_bool() == Some(true) {
+            bail!("Discord settings changed on another device. Choose your status again.");
+        }
+        Ok(())
+    }
+
+    pub async fn linked_channel(&self, channel_id: &str) -> Result<Value> {
+        Ok(self.send(self.client.get(format!("{API}/channels/{channel_id}"))).await?.json().await?)
+    }
+
+    pub async fn messages_around(&self, channel_id: &str, message: &str) -> Result<Vec<Message>> {
+        let url = format!("{API}/channels/{channel_id}/messages?limit={PAGE}&around={message}");
+        Ok(self.send(self.client.get(url)).await?.json().await?)
+    }
+
     pub async fn messages(&self, channel_id: &str, before: Option<&str>) -> Result<Vec<Message>> {
         let mut url = format!("{API}/channels/{channel_id}/messages?limit={PAGE}");
         if let Some(b) = before {
@@ -155,6 +273,22 @@ impl Http {
         let req = if add { self.client.put(url) } else { self.client.delete(url) };
         self.send(req).await?;
         Ok(())
+    }
+
+    /// Delivers a single click. A timed-out or rejected interaction is surfaced to the UI.
+    pub async fn send_interaction(&self, payload: &Value) -> Result<()> {
+        let response = self.client.post(format!("{API}/interactions")).json(payload).send().await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let details = response.json::<Value>().await.unwrap_or_default();
+        if !details["captcha_key"].is_null() || !details["captcha_sitekey"].is_null() {
+            bail!("Discord requires verification in its official client.");
+        }
+        let reason: String = details["message"].as_str().unwrap_or("Discord declined the action")
+            .chars().take(180).collect();
+        bail!("{status}: {reason}");
     }
 
     /// A user's full profile (bio, pronouns, banner, mutual guilds & friends).
@@ -324,6 +458,85 @@ fn fields(b: &[u8]) -> Vec<(u64, Field<'_>)> {
     out
 }
 
+pub(crate) fn valid_status(status: &str) -> bool {
+    matches!(status, "online" | "idle" | "dnd" | "invisible")
+}
+
+// PreloadedUserSettings { 1: Versions { 3: data_version }, 11: StatusSettings }
+// StatusSettings { 1: StringValue { 1: status }, 4: status_expires_at_ms, 5: status_created_at_ms }
+fn next_proto_field<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<(u64, Option<&'a [u8]>, Option<u64>)> {
+    let tag = read_varint(bytes, pos)?;
+    if tag < 8 { return None; }
+    match tag & 7 {
+        0 => Some((tag >> 3, None, Some(read_varint(bytes, pos)?))),
+        1 | 5 => {
+            let end = pos.checked_add(if tag & 7 == 1 { 8 } else { 4 })?;
+            bytes.get(*pos..end)?;
+            *pos = end;
+            Some((tag >> 3, None, None))
+        }
+        2 => {
+            let len = usize::try_from(read_varint(bytes, pos)?).ok()?;
+            let end = pos.checked_add(len)?;
+            let data = bytes.get(*pos..end)?;
+            *pos = end;
+            Some((tag >> 3, Some(data), None))
+        }
+        _ => None,
+    }
+}
+
+fn message_bytes(bytes: &[u8], wanted: u64) -> Option<Option<&[u8]>> {
+    let mut pos = 0;
+    let mut found = None;
+    while pos < bytes.len() {
+        let (number, value, _) = next_proto_field(bytes, &mut pos)?;
+        if number == wanted { found = Some(value?); }
+    }
+    Some(found)
+}
+
+fn settings_status(settings: &[u8]) -> Option<(u64, Option<&[u8]>)> {
+    let versions = message_bytes(settings, 1)??;
+    let mut pos = 0;
+    let mut version = None;
+    while pos < versions.len() {
+        let (number, _, value) = next_proto_field(versions, &mut pos)?;
+        if number == 3 { version = value; }
+    }
+    // A zero proto3 scalar is omitted from the wire format.
+    Some((version.unwrap_or(0), message_bytes(settings, 11)?))
+}
+
+fn put_wire_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+    for mut value in [field << 3 | 2, data.len() as u64] {
+        while value >= 128 {
+            out.push(value as u8 | 128);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    out.extend_from_slice(data);
+}
+
+fn status_patch(existing: &[u8], status: &str) -> Option<Vec<u8>> {
+    let mut child = Vec::new();
+    let mut settings = Vec::new();
+    let mut pos = 0;
+    while pos < existing.len() {
+        let from = pos;
+        let (number, ..) = next_proto_field(existing, &mut pos)?;
+        if !matches!(number, 1 | 4 | 5) {
+            settings.extend_from_slice(&existing[from..pos]);
+        }
+    }
+    put_wire_bytes(1, status.as_bytes(), &mut child);
+    put_wire_bytes(1, &child, &mut settings);
+    let mut patch = Vec::new();
+    put_wire_bytes(11, &settings, &mut patch);
+    Some(patch)
+}
+
 fn parse_favorite_gifs(settings: &[u8]) -> Vec<FavoriteGif> {
     let mut gifs = Vec::new();
     for (num, f) in fields(settings) {
@@ -381,6 +594,33 @@ mod tests {
     fn varint_field(num: u64, v: u64, out: &mut Vec<u8>) {
         varint(num << 3, out);
         varint(v, out);
+    }
+
+    #[test]
+    fn account_presence_patch_preserves_other_status_settings() {
+        let mut existing = Vec::new();
+        bytes_field(1, b"\x0a\x04idle", &mut existing);
+        varint_field(4, 100, &mut existing);
+        bytes_field(5, b"revert", &mut existing);
+        let preserved_from = existing.len();
+        bytes_field(2, b"\x08\x01", &mut existing);
+        bytes_field(3, b"custom status", &mut existing);
+        varint_field(25, 4, &mut existing);
+        let mut snapshot = Vec::new();
+        bytes_field(1, b"\x18\x37", &mut snapshot);
+        bytes_field(11, &existing, &mut snapshot);
+
+        let (version, status) = settings_status(&snapshot).unwrap();
+        assert_eq!(version, 55);
+        for label in ["online", "idle", "dnd", "invisible"] {
+            let patch = status_patch(status.unwrap(), label).unwrap();
+            let updated = message_bytes(&patch, 11).unwrap().unwrap();
+            assert!(updated.starts_with(&existing[preserved_from..]));
+            let wrapper = message_bytes(updated, 1).unwrap().unwrap();
+            assert_eq!(message_bytes(wrapper, 1), Some(Some(label.as_bytes())));
+            assert!(fields(updated).iter().all(|(field, _)| !matches!(field, 4 | 5)));
+        }
+        assert!(status_patch(&[0x1a, 0x7f], "online").is_none());
     }
 
     #[test]

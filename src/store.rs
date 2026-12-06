@@ -35,6 +35,10 @@ impl Guild {
         self.categories.get(id)?.name.as_deref()
     }
 
+    pub fn component_channels(&self) -> impl Iterator<Item = &Channel> {
+        self.channels.iter().chain(&self.voice_channels).chain(self.categories.values())
+    }
+
     pub fn sidebar_channels(&self) -> Vec<&Channel> {
         let mut channels: Vec<_> = self.channels.iter().chain(&self.voice_channels).collect();
         if !self.voice_channels.is_empty() {
@@ -152,8 +156,10 @@ pub struct FullProfile {
 #[derive(Default)]
 pub struct Store {
     pub me: Option<User>,
+    pub session_id: Option<String>,
     premium_type: Option<u64>,
     pub profiles: HashMap<String, User>,
+    server_identities: HashMap<String, crate::model::ServerIdentity>,
     /// Richer profile data fetched from /users/{id}/profile (+ saved note).
     pub full_profiles: HashMap<String, FullProfile>,
     pub friends: HashSet<String>,
@@ -257,6 +263,10 @@ impl Store {
         if !u.username.is_empty() { profile.username.clone_from(&u.username); }
         if u.bio.is_some() { profile.bio.clone_from(&u.bio); }
         if u.pronouns.is_some() { profile.pronouns.clone_from(&u.pronouns); }
+        if let Some(identity) = &u.primary_guild {
+            self.server_identities.insert(u.id.clone(), identity.clone());
+            profile.primary_guild = Some(identity.clone());
+        }
         if let Some(hash) = &u.avatar {
             self.avatars.insert(u.id.clone(), hash.clone());
         }
@@ -283,14 +293,19 @@ impl Store {
 
     /// Give DMs a readable name built from their recipients.
     fn name_dm(&self, ch: &mut Channel) {
-        if ch.name.as_deref().is_some_and(|n| !n.is_empty()) {
+        if !ch.generated_name && ch.name.as_deref().is_some_and(|n| !n.is_empty()) {
             return;
         }
         let mut names: Vec<String> = ch.recipients.iter().map(|u| u.display().to_string()).collect();
         for id in &ch.recipient_ids {
-            names.push(self.users.get(id).cloned().unwrap_or_else(|| id.clone()));
+            if !ch.recipients.iter().any(|user| &user.id == id) {
+                names.push(self.users.get(id).cloned().unwrap_or_else(|| id.clone()));
+            }
         }
-        ch.name = Some(if names.is_empty() { "Unknown DM".into() } else { names.join(", ") });
+        ch.generated_name = true;
+        ch.name = Some(if names.is_empty() {
+            if ch.kind == kind::GROUP_DM { "Group DM".into() } else { "Unknown DM".into() }
+        } else { names.join(", ") });
     }
 
     fn parse_guild(&mut self, v: &Value) -> Option<Guild> {
@@ -371,12 +386,37 @@ impl Store {
         self.guilds.iter().any(|guild| guild.id == id) && self.update_guild_expressions(id, value)
     }
 
+    pub fn server_identity(&self, user_id: &str) -> Option<&crate::model::ServerIdentity> {
+        self.server_identities.get(user_id)
+    }
+
+    fn update_server_identity(&mut self, user_id: &str, fields: &Value) -> bool {
+        let Some(value) = fields.get("primary_guild").or_else(|| fields.get("clan")) else { return false };
+        let identity: Option<crate::model::ServerIdentity> = serde_json::from_value(value.clone()).ok();
+        if let Some(identity) = &identity {
+            self.server_identities.insert(user_id.to_owned(), identity.clone());
+        } else {
+            self.server_identities.remove(user_id);
+        }
+        if let Some(profile) = self.profiles.get_mut(user_id) {
+            profile.primary_guild.clone_from(&identity);
+        }
+        if let Some(me) = &mut self.me && me.id == user_id {
+            me.primary_guild = identity;
+        }
+        true
+    }
+
     pub fn on_current_user_update(&mut self, user: &Value) -> bool {
+        let mut changed = false;
         if let Some(premium) = user.get("premium_type") {
             self.premium_type = premium.as_u64();
-            return true;
+            changed = true;
         }
-        false
+        if let Some(id) = self.my_id().map(str::to_owned) {
+            changed |= self.update_server_identity(&id, user);
+        }
+        changed
     }
 
     fn expression_destination(&self, channel_id: &str) -> Option<(&Guild, &Channel)> {
@@ -430,10 +470,12 @@ impl Store {
     }
 
     pub fn on_ready(&mut self, d: &Value) {
+        self.session_id = d["session_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
         self.guild_emojis.clear();
         self.guild_stickers.clear();
         self.premium_type = d["user"]["premium_type"].as_u64();
         self.profiles.clear();
+        self.server_identities.clear();
         self.full_profiles.clear();
         self.presences.clear();
         self.friends.clear();
@@ -568,6 +610,7 @@ impl Store {
     pub fn set_full_profile(&mut self, user_id: &str, profile: &Value, note: Option<String>) {
         let up = &profile["user_profile"];
         let user = &profile["user"];
+        self.update_server_identity(user_id, user);
         let bio = up["bio"].as_str().or_else(|| user["bio"].as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string);
         let pronouns = up["pronouns"]
             .as_str()
@@ -836,9 +879,55 @@ impl Store {
         before != self.guilds.len()
     }
 
+    pub fn group_dm(&self, id: &str) -> Option<&Channel> {
+        self.guilds.first()?.channels.iter().find(|channel| channel.kind == kind::GROUP_DM && channel.id == id)
+    }
+
+    pub fn update_group_recipient(&mut self, channel: &str, user: &str, profile: Option<User>, added: bool) -> bool {
+        let Some(mut group) = self.group_dm(channel).cloned() else { return false };
+        if let Some(profile) = &profile { self.remember_user(profile); }
+        if added {
+            if let Some(profile) = profile
+                && !group.recipients.iter().any(|entry| entry.id == user)
+            {
+                group.recipients.push(profile);
+            }
+            if !group.recipient_ids.iter().any(|id| id == user) && !group.recipients.iter().any(|entry| entry.id == user) {
+                group.recipient_ids.push(user.to_owned());
+            }
+        } else {
+            group.recipient_ids.retain(|id| id != user);
+            group.recipients.retain(|entry| entry.id != user);
+        }
+        self.name_dm(&mut group);
+        let dms = self.dms();
+        dms.upsert(group);
+        dms.sort();
+        true
+    }
+
     pub fn upsert_channel(&mut self, d: &Value) -> bool {
+        let previous = d["id"].as_str()
+            .and_then(|id| self.guilds.first()?.channels.iter().find(|channel| channel.id == id));
         let Ok(mut ch) = Channel::deserialize(d) else { return false };
+        if let Some(previous) = previous {
+            if d.get("type").is_none() { ch.kind = previous.kind; }
+            if d.get("name").is_none() {
+                ch.name.clone_from(&previous.name);
+                ch.generated_name = previous.generated_name;
+            }
+            if d.get("icon").is_none() { ch.icon.clone_from(&previous.icon); }
+            if d.get("owner_id").is_none() { ch.owner_id.clone_from(&previous.owner_id); }
+            if d.get("application_id").is_none() { ch.application_id.clone_from(&previous.application_id); }
+            if d.get("managed").is_none() { ch.managed = previous.managed; }
+            if d.get("recipients").is_none() && d.get("recipient_ids").is_none() {
+                ch.recipients.clone_from(&previous.recipients);
+                ch.recipient_ids.clone_from(&previous.recipient_ids);
+            }
+            if d.get("last_message_id").is_none() { ch.last_message_id.clone_from(&previous.last_message_id); }
+        }
         if ch.is_dm() {
+            for user in &ch.recipients { self.remember_user(user); }
             self.name_dm(&mut ch);
             let dms = self.dms();
             dms.upsert(ch);
@@ -943,6 +1032,15 @@ impl Store {
         if let Some(embeds) = d.get("embeds").and_then(|value| Deserialize::deserialize(value).ok()) {
             m.embeds = embeds;
         }
+        if let Some(flags) = d["flags"].as_u64() {
+            m.flags = flags;
+        }
+        if let Some(application) = d.get("application_id").and_then(|value| Deserialize::deserialize(value).ok()) {
+            m.application_id = application;
+        }
+        if let Some(application) = d.get("application").and_then(|value| Deserialize::deserialize(value).ok()) {
+            m.application = application;
+        }
         if let Some(components) = d.get("components").and_then(|value| Deserialize::deserialize(value).ok()) {
             m.components = components;
         }
@@ -967,6 +1065,44 @@ mod tests {
             "author": { "id": "u", "username": "u" }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn partial_group_edit_preserves_owner_and_members() {
+        use serde_json::json;
+        let mut store = Store::default();
+        store.on_ready(&json!({"user":{"id":"1","username":"Tester"}}));
+        assert!(store.upsert_channel(&json!({
+            "id": "123", "type": 3, "owner_id": "1", "name": "Before", "icon": "image",
+            "recipients": [{"id":"2","username":"Alice"},{"id":"3","username":"Bob"}]
+        })));
+        assert!(store.upsert_channel(&json!({"id":"123", "name":"After"})));
+        let group = &store.guilds[0].channels[0];
+        assert_eq!(group.name.as_deref(), Some("After"));
+        assert_eq!(group.owner_id.as_deref(), Some("1"));
+        assert_eq!(group.icon.as_deref(), Some("image"));
+        assert_eq!(group.recipients.len(), 2);
+        assert!(store.upsert_channel(&json!({"id":"123", "name":null, "icon":null})));
+        let group = &store.guilds[0].channels[0];
+        assert!(group.generated_name);
+        assert!(group.icon.is_none());
+        assert_eq!(group.recipients.len(), 2);
+    }
+
+    #[test]
+    fn server_tag_can_be_hidden_and_cleared() {
+        use serde_json::json;
+        let mut store = Store::default();
+        assert!(store.update_server_identity("1", &json!({"primary_guild":{
+            "identity_guild_id":"10", "identity_enabled":true, "tag":"TAG"
+        }})));
+        assert!(store.server_identity("1").unwrap().identity_enabled.unwrap());
+        assert!(store.update_server_identity("1", &json!({"primary_guild":{
+            "identity_guild_id":"10", "identity_enabled":false, "tag":"TAG"
+        }})));
+        assert!(!store.server_identity("1").unwrap().identity_enabled.unwrap());
+        assert!(store.update_server_identity("1", &json!({"primary_guild":null})));
+        assert!(store.server_identity("1").is_none());
     }
 
     #[test]

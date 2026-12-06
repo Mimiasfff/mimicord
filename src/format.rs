@@ -25,6 +25,7 @@ fn format_local(t: DateTime<Local>) -> String {
 pub enum MessagePart<'a> {
     Text(Cow<'a, str>),
     Mention(String),
+    ChannelMention { id: &'a str, label: String },
     CustomEmoji {
         name: &'a str,
         id: &'a str,
@@ -47,7 +48,9 @@ pub fn content_parts<'a>(content: &'a str, store: &Store) -> Vec<MessagePart<'a>
             Some(MessagePart::CustomEmoji { name, id, animated })
         } else {
             replace_token(inner, store).map(|value| {
-                if inner.starts_with('@') || inner.starts_with('#') {
+                if let Some(id) = inner.strip_prefix('#') {
+                    MessagePart::ChannelMention { id, label: value }
+                } else if inner.starts_with('@') {
                     MessagePart::Mention(value)
                 } else {
                     MessagePart::Text(Cow::Owned(value))
@@ -116,7 +119,9 @@ pub fn render_content(m: &Message, store: &Store) -> String {
     for part in message_parts(m, store) {
         match part {
             MessagePart::Text(text) => output.push_str(&text),
-            MessagePart::Mention(text) => output.push_str(&clean_text(&text)),
+            MessagePart::Mention(text) | MessagePart::ChannelMention { label: text, .. } => {
+                output.push_str(&clean_text(&text));
+            }
             MessagePart::CustomEmoji { name, .. } => {
                 output.push(':');
                 output.push_str(name);
