@@ -253,6 +253,10 @@ impl ServerAccess {
             .unwrap_or((i64::MIN, std::cmp::Reverse(u64::MAX)))
     }
 
+    pub fn can_edit_permissions(&self, role: &Role) -> bool {
+        if role.id == self.server.id { self.allows(ROLES) } else { self.can_edit_role(role) }
+    }
+
     pub fn can_edit_role(&self, role: &Role) -> bool {
         self.allows(ROLES)
             && !role.managed
@@ -272,6 +276,8 @@ impl ServerAccess {
 
 #[derive(Debug, Clone)]
 pub enum ServerAction {
+    RolePermissions { id: String, original: u128, value: u128 },
+    ChannelOverride { channel: String, role: String, original: OverwriteBits, value: OverwriteBits },
     BoostHeader {
         show: bool,
     },
@@ -331,7 +337,7 @@ impl ServerAction {
             | Self::Vanity { .. }
             | Self::BoostHeader { .. } => GUILD,
             Self::CreateChannel { .. } | Self::RenameChannel { .. } => CHANNELS,
-            Self::CreateRole { .. } | Self::RenameRole { .. } => ROLES,
+            Self::CreateRole { .. } | Self::RenameRole { .. } | Self::RolePermissions { .. } | Self::ChannelOverride { .. } => ROLES,
             Self::Kick { .. } => KICK,
             Self::Ban { .. } | Self::Unban { .. } => BAN,
             Self::Timeout { .. } => TIMEOUT,
@@ -339,6 +345,73 @@ impl ServerAction {
         }
     }
 }
+
+pub const VIEW_AUDIT_LOG: u128 = 1 << 7;
+
+pub const ROLE_FLAGS: &[(&str, u128)] = &[
+    ("View channels", 1 << 10), ("Send messages", 1 << 11), ("Read message history", 1 << 16),
+    ("Add reactions", 1 << 6), ("Embed links", 1 << 14), ("Attach files", 1 << 15),
+    ("Connect to voice", 1 << 20), ("Speak", 1 << 21), ("Manage messages", MESSAGES),
+    ("Manage channels", CHANNELS), ("Manage roles", ROLES), ("View audit log", VIEW_AUDIT_LOG),
+    ("Kick members", KICK), ("Ban members", BAN), ("Time out members", TIMEOUT),
+    ("Manage server", GUILD), ("Administrator", ADMIN),
+];
+pub const CHANNEL_FLAGS: &[(&str, u128)] = &[
+    ("View channel", 1 << 10), ("Send messages", 1 << 11), ("Read message history", 1 << 16),
+    ("Add reactions", 1 << 6), ("Embed links", 1 << 14), ("Attach files", 1 << 15),
+    ("Connect to voice", 1 << 20), ("Speak", 1 << 21), ("Manage messages", MESSAGES),
+    ("Manage channel", CHANNELS), ("Manage permissions", ROLES),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverwriteBits {
+    pub allow: u128,
+    pub deny: u128,
+}
+
+impl OverwriteBits {
+    pub fn current(channel: &crate::model::Channel, role: &str) -> Self {
+        channel.permission_overwrites.iter().find(|entry| entry.kind == 0 && entry.id == role)
+            .map_or(Self::default(), |entry| Self { allow: bits(&entry.allow), deny: bits(&entry.deny) })
+    }
+
+    pub fn changes(self, original: Self) -> u128 {
+        (self.allow ^ original.allow) | (self.deny ^ original.deny)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditLog {
+    pub audit_log_entries: Vec<AuditEntry>,
+    #[serde(default)]
+    pub users: Vec<User>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    pub action_type: u16,
+    pub user_id: Option<String>,
+    pub target_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl AuditEntry {
+    pub fn label(&self) -> String {
+        let action = match self.action_type {
+            1 => "Updated server", 10 => "Created channel", 11 => "Updated channel", 12 => "Deleted channel",
+            13 => "Created channel override", 14 => "Updated channel override", 15 => "Deleted channel override",
+            20 => "Kicked member", 22 => "Banned member", 23 => "Unbanned member", 24 => "Updated member",
+            25 => "Updated member roles", 30 => "Created role", 31 => "Updated role", 32 => "Deleted role",
+            40 => "Created invite", 41 => "Updated invite", 42 => "Deleted invite",
+            72 | 73 => "Deleted messages", 74 => "Pinned message", 75 => "Unpinned message",
+            140 => "Created AutoMod rule", 141 => "Updated AutoMod rule", 142 => "Deleted AutoMod rule",
+            _ => return format!("Action {}", self.action_type),
+        };
+        action.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

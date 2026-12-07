@@ -19,11 +19,24 @@ pub struct MyBoosts {
     job: Option<Receiver<Reply>>,
     selected: Option<(String, String)>,
     feedback: Option<(bool, String)>,
+    remove: Option<(String, String, String, String)>,
 }
 
 enum Reply {
     Slots(Result<Vec<BoostSlot>, String>),
-    Applied(Result<(), String>),
+    Saved(&'static str, Result<(), String>),
+}
+
+enum Change {
+    Apply {
+        guild: String,
+        slot: String,
+    },
+    Remove {
+        slot: String,
+        guild: String,
+        subscription: String,
+    },
 }
 
 impl MyBoosts {
@@ -36,10 +49,10 @@ impl MyBoosts {
             self.job = None;
             match reply {
                 Reply::Slots(result) => self.slots = Some(result),
-                Reply::Applied(result) => match result {
+                Reply::Saved(message, result) => match result {
                     Ok(()) => {
                         self.selected = None;
-                        self.feedback = Some((true, "Boost applied.".into()));
+                        self.feedback = Some((true, message.into()));
                         self.request(ui, client, None);
                     }
                     Err(error) => {
@@ -113,10 +126,25 @@ impl MyBoosts {
                                     .add_enabled(!busy, Button::new("Choose server"))
                                     .clicked()
                                 {
+                                    self.remove = None;
                                     self.selected = Some((slot.id.clone(), String::new()));
                                 }
                             } else if let Some(guild) = assigned {
                                 ui.hyperlink_to("View server in Discord", server_url(guild));
+                                if let Some(id) =
+                                    slot.removable(now).and_then(|boost| boost.id.as_ref())
+                                    && ui
+                                        .add_enabled(!busy, Button::new("Remove boost…"))
+                                        .clicked()
+                                {
+                                    self.selected = None;
+                                    self.remove = Some((
+                                        slot.id.clone(),
+                                        guild.id.clone(),
+                                        id.clone(),
+                                        guild.name.clone(),
+                                    ));
+                                }
                             }
                         });
                     });
@@ -165,7 +193,10 @@ impl MyBoosts {
                                 )
                                 .clicked()
                                 {
-                                    apply = Some((destination.clone(), slot.clone()));
+                                    apply = Some(Change::Apply {
+                                        guild: destination.clone(),
+                                        slot: slot.clone(),
+                                    });
                                 }
                                 clear = ui.add_enabled(!busy, Button::new("Cancel")).clicked();
                             });
@@ -178,8 +209,30 @@ impl MyBoosts {
             }
             None => {}
         }
+        if let Some((slot, guild, subscription, name)) = self.remove.clone() {
+            setting_row(
+                ui,
+                &format!("Remove boost from {name}?"),
+                "The server may lose perks. Discord controls when the boost can be applied again.",
+                |ui| {
+                    if ui
+                        .add_enabled(!busy, Button::new("Confirm removal"))
+                        .clicked()
+                    {
+                        apply = Some(Change::Remove {
+                            slot,
+                            guild,
+                            subscription,
+                        });
+                        clear = true;
+                    }
+                    clear |= ui.add_enabled(!busy, Button::new("Cancel")).clicked();
+                },
+            );
+        }
         if clear {
             self.selected = None;
+            self.remove = None;
         }
         if refresh {
             self.feedback = None;
@@ -191,15 +244,26 @@ impl MyBoosts {
         }
     }
 
-    fn request(&mut self, ui: &Ui, client: &Client, apply: Option<(String, String)>) {
+    fn request(&mut self, ui: &Ui, client: &Client, apply: Option<Change>) {
         let ctx = ui.ctx().clone();
         let (http, rt) = client.server_transport();
         let (send, receive) = mpsc::channel();
         self.job = Some(receive);
         rt.spawn(async move {
             let reply = match apply {
-                Some((guild, slot)) => Reply::Applied(
+                Some(Change::Apply { guild, slot }) => Reply::Saved(
+                    "Boost applied.",
                     http.apply_existing_boost(&guild, &slot)
+                        .await
+                        .map_err(|error| error.to_string()),
+                ),
+                Some(Change::Remove {
+                    slot,
+                    guild,
+                    subscription,
+                }) => Reply::Saved(
+                    "Boost removed.",
+                    http.remove_existing_boost(&slot, &guild, &subscription)
                         .await
                         .map_err(|error| error.to_string()),
                 ),
@@ -343,7 +407,192 @@ pub fn server_page(
     });
     hint(
         ui,
-        "Open the server’s Boosts tab in Discord to allocate boosts between levels and additional perks.",
+        "Use the server’s Boosts tab in Discord to manage boost levels.",
     );
     (action, branding)
+}
+
+#[derive(Default)]
+pub struct Powerups {
+    perks: Option<Vec<mimicord::boosts::Powerup>>,
+    pending: Option<Receiver<PowerupReply>>,
+    confirmation: Option<PowerupChange>,
+    feedback: Option<(bool, String)>,
+}
+
+#[derive(Clone)]
+struct PowerupChange {
+    perk: mimicord::boosts::Powerup,
+    remove: Option<String>,
+}
+
+enum PowerupReply {
+    Catalog(Result<Vec<mimicord::boosts::Powerup>, String>),
+    Saved(Result<(), String>),
+}
+
+impl Powerups {
+    pub fn show(&mut self, ui: &mut Ui, client: &Client, access: &ServerAccess) {
+        let guild = &access.server.id;
+        if let Some(reply) = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.try_recv().ok())
+        {
+            self.pending = None;
+            match reply {
+                PowerupReply::Catalog(Ok(perks)) => self.perks = Some(perks),
+                PowerupReply::Catalog(Err(error)) => {
+                    self.perks = None;
+                    self.feedback = Some((false, error));
+                }
+                PowerupReply::Saved(result) => {
+                    self.feedback = Some(match result {
+                        Ok(()) => (true, "Boost allocation updated.".into()),
+                        Err(error) => (false, error),
+                    });
+                    self.request(ui, client, guild, &access.actor, None);
+                }
+            }
+        }
+        ui.separator();
+        ui.heading("Boost allocation");
+        let busy = self.pending.is_some();
+        if ui
+            .add_enabled(
+                !busy,
+                Button::new(if self.perks.is_some() {
+                    "Refresh perks"
+                } else {
+                    "Load perks"
+                }),
+            )
+            .clicked()
+        {
+            self.confirmation = None;
+            self.feedback = None;
+            self.request(ui, client, guild, &access.actor, None);
+        }
+        if busy {
+            ui.spinner();
+        }
+        if let Some((success, message)) = &self.feedback {
+            let color = if *success {
+                theme::p().green
+            } else {
+                theme::p().red
+            };
+            ui.label(RichText::new(message).color(color));
+        }
+        let Some(perks) = &self.perks else {
+            return;
+        };
+        if perks.is_empty() {
+            ui.label("Discord returned no allocatable perks for this server.");
+        }
+        let editable = !busy && access.allows(GUILD);
+        for perk in perks {
+            let assigned = perk.entitlements.len();
+            ui.push_id(&perk.sku, |ui| {
+                let detail = format!("{} boosts per allocation · {assigned} active", perk.cost);
+                setting_row(ui, &perk.name, &detail, |ui| {
+                    if !access.allows(GUILD) {
+                        return;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                editable && assigned < perk.limit,
+                                Button::new("Allocate…"),
+                            )
+                            .clicked()
+                        {
+                            self.confirmation = Some(PowerupChange {
+                                perk: perk.clone(),
+                                remove: None,
+                            });
+                        }
+                        if let Some(id) = perk.entitlements.last()
+                            && ui
+                                .add_enabled(editable, Button::new("Remove one…"))
+                                .clicked()
+                        {
+                            self.confirmation = Some(PowerupChange {
+                                perk: perk.clone(),
+                                remove: Some(id.clone()),
+                            });
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(change) = self.confirmation.clone() {
+            let (label, detail) = if change.remove.is_some() {
+                (
+                    "Remove allocation",
+                    format!(
+                        "Remove one {} allocation from this server?",
+                        change.perk.name
+                    ),
+                )
+            } else {
+                (
+                    "Confirm allocation",
+                    format!(
+                        "Allocate {} boosts to {}?",
+                        change.perk.cost, change.perk.name
+                    ),
+                )
+            };
+            setting_row(ui, label, &detail, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if primary_button(ui, editable, "Confirm").clicked() {
+                        self.confirmation = None;
+                        self.feedback = None;
+                        self.request(ui, client, guild, &access.actor, Some(change));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirmation = None;
+                    }
+                });
+            });
+        }
+    }
+
+    fn request(
+        &mut self,
+        ui: &Ui,
+        client: &Client,
+        guild: &str,
+        actor: &str,
+        change: Option<PowerupChange>,
+    ) {
+        let (http, rt) = client.server_transport();
+        let (send, receive) = mpsc::channel();
+        let ctx = ui.ctx().clone();
+        let (guild, actor) = (guild.to_owned(), actor.to_owned());
+        self.pending = Some(receive);
+        rt.spawn(async move {
+            let reply = match change {
+                Some(change) => PowerupReply::Saved(
+                    http.change_guild_powerup(
+                        &guild,
+                        &actor,
+                        &change.perk.sku,
+                        change.perk.cost,
+                        change.remove.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string()),
+                ),
+                None => PowerupReply::Catalog(
+                    http.guild_powerups(&guild)
+                        .await
+                        .map_err(|error| error.to_string()),
+                ),
+            };
+            let _ = send.send(reply);
+            ctx.request_repaint();
+        });
+    }
 }

@@ -1,7 +1,7 @@
 //! The main chat screen: server rail, channel sidebar, messages, composer,
 //! member list, GIF picker, status menu and the settings window.
 
-use std::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::{HashMap, HashSet}};
 use std::f32::consts::TAU;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -14,8 +14,8 @@ use eframe::egui::{
     vec2,
 };
 use mimicord::client::{AppEvent, ChannelLink, Client, MAX_UPLOAD, Upload};
-use mimicord::format::render_content;
-use mimicord::model::{Message, Presence};
+use mimicord::format::boost_announcement;
+use mimicord::model::{Message, Presence, sf};
 use mimicord::store::{DM_ID, ListItem, Store};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -80,6 +80,8 @@ pub struct Chat {
     component_menu: Option<ComponentMenu>,
     account_controls: AccountControls,
     my_boosts: crate::boost_ui::MyBoosts,
+    spotify: crate::activity::SpotifyConnection,
+    rich_presence: crate::rich_presence::Editor,
     server_manager: crate::server_manager::ServerManager,
     drafts: HashMap<String, ChannelDraft>,
     new_folder: Option<(String, String)>,
@@ -87,6 +89,7 @@ pub struct Chat {
     friend_search: String,
     collapsed_categories: HashSet<String>,
     auto_scroll: Option<(String, Pos2)>,
+    history_anchor: Option<HistoryAnchor>,
     hovered_message: Option<String>,
     input: String,
     scroll_to_bottom: bool,
@@ -97,6 +100,7 @@ pub struct Chat {
     call_lab_requested: bool,
     /// Files waiting to be sent with the next message.
     pending: Vec<(Upload, u64)>,
+    poll_composer: Option<crate::poll::Composer>,
     pick_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     gif_open: bool,
     gif_search: String,
@@ -119,6 +123,7 @@ pub struct Chat {
     emoji_for: Option<String>,
     emoji_anchor: Rect,
     emoji_search: String,
+    emoji_focus: bool,
     /// Quick switcher (Ctrl+K).
     switcher_open: bool,
     switcher_query: String,
@@ -143,6 +148,20 @@ fn message_button_id() -> egui::Id {
     egui::Id::NULL.with("message_button")
 }
 
+
+struct HistoryAnchor {
+    channel: String,
+    oldest: String,
+    message: String,
+    from_viewport_top: f32,
+}
+
+impl HistoryAnchor {
+    fn needs_restore(&self, channel: &str, oldest: &str) -> bool {
+        let oldest = sf(oldest);
+        self.channel == channel && oldest != 0 && oldest < sf(&self.oldest)
+    }
+}
 
 /// A target for a jump in the quick switcher.
 struct JumpTarget {
@@ -170,6 +189,7 @@ enum UploadMenu {
     Media,
     Gif,
     Sticker,
+    Poll,
 }
 
 struct ChannelRow {
@@ -203,6 +223,8 @@ impl Chat {
             component_menu: None,
             account_controls: AccountControls::default(),
             my_boosts: crate::boost_ui::MyBoosts::default(),
+            spotify: crate::activity::SpotifyConnection::default(),
+            rich_presence: crate::rich_presence::Editor::default(),
             server_manager: crate::server_manager::ServerManager::default(),
             drafts: HashMap::new(),
             new_folder: None,
@@ -210,6 +232,7 @@ impl Chat {
             friend_search: String::new(),
             collapsed_categories: HashSet::new(),
             auto_scroll: None,
+            history_anchor: None,
             hovered_message: None,
             input: String::new(),
             scroll_to_bottom: false,
@@ -219,6 +242,7 @@ impl Chat {
             settings_open: false,
             call_lab_requested: false,
             pending: Vec::new(),
+            poll_composer: None,
             pick_rx: None,
             gif_open: false,
             gif_search: String::new(),
@@ -236,6 +260,7 @@ impl Chat {
             emoji_for: None,
             emoji_anchor: Rect::NOTHING,
             emoji_search: String::new(),
+            emoji_focus: false,
             switcher_open: false,
             switcher_query: String::new(),
             switcher_sel: 0,
@@ -411,6 +436,7 @@ impl Chat {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut Settings, images: &mut Images) {
+        images.set_audio_channel(self.client.open.as_deref());
         let p = theme::p();
         ui.painter().rect_filled(ui.max_rect(), 0, p.rail);
         let look = Look { images: settings.load_images, animate: settings.load_images && settings.animate_gifs };
@@ -438,10 +464,10 @@ impl Chat {
                 self.replying = None;
             }
         }
-        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() {
+        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && self.poll_composer.is_none() {
             self.handle_shortcuts(ui, settings);
         }
-        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && !self.settings_open && !self.switcher_open && !self.friends_open
+        if self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && self.poll_composer.is_none() && !self.settings_open && !self.switcher_open && !self.friends_open
             && self.new_folder.is_none() && self.lightbox.is_none()
         {
             let direction = ui.input(|i| {
@@ -525,7 +551,7 @@ impl Chat {
                 )
                 .show(ui.ctx(), |ui| {
                     let sheen = ui.painter().add(Shape::Noop);
-                    let logout = settings_ui(ui, settings, &account, max_h, &self.client, &mut self.my_boosts);
+                    let logout = settings_ui(ui, settings, &account, max_h, &self.client, &mut self.my_boosts, &mut self.spotify, &mut self.rich_presence);
                     ui.add_space(16.0);
                     let done = crate::settings::action_row(ui, |ui| {
                             let done = egui::Button::new(RichText::new("Done").family(semibold()).color(p.accent_ink()))
@@ -582,6 +608,20 @@ impl Chat {
         }
         self.show_component_menu(ui);
         self.show_bot_form(ui);
+        if let Some(vote) = crate::poll::take_vote(ui.ctx()) {
+            self.client.vote_poll(vote.channel, vote.message, vote.answers);
+        }
+        if let Some((channel, draft)) = self.client.failed_poll.take()
+            && self.client.open.as_deref() == Some(&channel)
+        {
+            self.poll_composer = Some(crate::poll::Composer { channel, draft });
+        }
+        if let Some(poll) = &mut self.poll_composer {
+            let (post, close) = poll.show(ui.ctx());
+            if close || (post && self.client.create_poll(poll.channel.clone(), poll.draft.clone())) {
+                self.poll_composer = None;
+            }
+        }
         self.account_controls.show(ui.ctx(), &mut self.client);
         self.server_manager.show(ui.ctx(), &mut self.client, images);
 
@@ -955,6 +995,7 @@ impl Chat {
             self.emoji_for = Some(String::new());
             self.emoji_anchor = anchor;
             self.emoji_search.clear();
+            self.emoji_focus = true;
             self.gif_open = false;
             self.sticker_open = false;
         }
@@ -1828,14 +1869,15 @@ impl Chat {
         let p = theme::p();
         let id = egui::Id::unique("mimicord-composer");
         // Enter sends, Shift+Enter makes a new line.
-        let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && ui.memory(|m| m.has_focus(id));
+        let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && self.poll_composer.is_none() && ui.memory(|m| m.has_focus(id));
         if focused && !self.settings_open && self.lightbox.is_none() {
             self.take_pasted_files(ui.ctx());
         }
         if focused
-            && egui::TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range())
-                .is_some_and(|range| range.is_empty() && range.primary.index == egui::text::CharIndex(self.input.chars().count()))
-            && let Some((start, matches)) = self.mention_completions().or_else(|| self.emoji_completions())
+            && let Some((start, end)) = composer_selection(ui.ctx(), &self.input)
+            && start == end
+            && let Some((range, matches)) = (end == self.input.len()).then(|| self.mention_completions()).flatten()
+                .map(|(start, matches)| (start..end, matches)).or_else(|| self.emoji_completions(end))
         {
             let tab = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
             let mut chosen = tab.then_some(0);
@@ -1849,14 +1891,10 @@ impl Chat {
             });
             if let Some(index) = chosen {
                 let entry = &matches[index].1;
-                self.input.replace_range(start.., entry);
-                self.input.push(' ');
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-                    let cursor = egui::text::CCursor::new(self.input.chars().count());
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
-                    state.store(ui.ctx(), id);
-                }
-                self.focus_input = true;
+                let add_space = self.input[range.end..].chars().next()
+                    .is_none_or(|c| !c.is_whitespace() && !matches!(c, ')' | ']' | '}' | ',' | '.' | '!' | '?'));
+                let entry = if add_space { format!("{entry} ") } else { entry.clone() };
+                self.insert_composer_text(ui.ctx(), range, &entry);
             }
         }
         let enter = consume_plain_enter(ui, focused);
@@ -1934,6 +1972,10 @@ impl Chat {
                             upload_action = Some(UploadMenu::Gif);
                             ui.close();
                         }
+                        if ui.button("Create poll").clicked() {
+                            upload_action = Some(UploadMenu::Poll);
+                            ui.close();
+                        }
                         if ui.button("😀  Send a sticker").clicked() {
                             upload_action = Some(UploadMenu::Sticker);
                             ui.close();
@@ -1947,6 +1989,13 @@ impl Chat {
                             self.gif_open = true;
                             if self.client.gifs.is_none() {
                                 self.client.fetch_gifs();
+                            }
+                        }
+                        Some(UploadMenu::Poll) => {
+                            if let Some(channel) = self.client.open.clone() {
+                                self.poll_composer = Some(crate::poll::Composer::new(channel));
+                                self.gif_open = false;
+                                self.sticker_open = false;
                             }
                         }
                         Some(UploadMenu::Sticker) => {
@@ -2067,22 +2116,32 @@ impl Chat {
         (!matches.is_empty()).then_some((start, matches))
     }
 
-    fn emoji_completions(&self) -> Option<(usize, Vec<(String, String)>)> {
-        let (start, name) = crate::emoji::trailing_shortcode(&self.input)?;
+    fn emoji_completions(&self, cursor: usize) -> Option<(std::ops::Range<usize>, Vec<(String, String)>)> {
+        let (range, name) = crate::emoji::shortcode_at(&self.input, cursor)?;
         let query = name.to_ascii_lowercase();
         let channel_id = self.client.open.as_deref()?;
         let mut matches: Vec<_> = self.client.store.emoji_catalog(channel_id)
             .flat_map(|(_, entries)| entries)
             .filter(|emoji| emoji.name.to_ascii_lowercase().starts_with(&query))
             .map(|emoji| (emoji.name.clone(), emoji.message_code()))
-            .chain(crate::emoji::SHORTCODES.iter()
-                .filter(|(name, _)| name.starts_with(&query))
-                .map(|(name, value)| (name.to_string(), value.to_string())))
+            .chain(crate::emoji::unicode_matches(&query, true, 6).into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned())))
             .collect();
         matches.sort_by_cached_key(|(name, _)| (name.to_ascii_lowercase() != query, name.to_ascii_lowercase()));
         matches.truncate(6);
         for (name, _) in &mut matches { *name = format!(":{name}:"); }
-        (!matches.is_empty()).then_some((start, matches))
+        (!matches.is_empty()).then_some((range, matches))
+    }
+
+    fn insert_composer_text(&mut self, ctx: &egui::Context, range: std::ops::Range<usize>, entry: &str) {
+        let after = range.start + entry.len();
+        self.input.replace_range(range, entry);
+        let id = egui::Id::unique("mimicord-composer");
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let cursor = egui::text::CCursor::new(self.input[..after].chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+        state.store(ctx, id);
+        self.focus_input = true;
     }
 
     fn gif_picker(&mut self, ui: &mut Ui, images: &mut Images, look: Look) {
@@ -2124,7 +2183,6 @@ impl Chat {
                         .iter()
                         .flatten()
                         .filter(|g| query.is_empty() || g.url.to_lowercase().contains(&query))
-                        .cloned()
                         .collect();
                     if self.client.gifs_loading && gifs.is_empty() {
                         ui.horizontal(|ui| {
@@ -2136,15 +2194,18 @@ impl Chat {
                     } else if gifs.is_empty() {
                         ui.label(RichText::new("No saved GIFs found. Star GIFs in Discord to see them here.").color(p.muted));
                     }
-                    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        let cols = 3;
-                        let gap = 6.0;
-                        let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-                        let tile = vec2(tile_w, (tile_w * 0.78).round());
-                        for row in gifs.chunks(cols) {
+                    let cols = 3;
+                    let gap = 6.0;
+                    let tile_w = ((ui.available_width() - 18.0 - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                    let tile = vec2(tile_w, (tile_w * 0.78).round());
+                    ui.spacing_mut().item_spacing.y = gap;
+                    ScrollArea::vertical().id_salt("saved_gif_grid").auto_shrink(false).show_rows(
+                        ui, tile.y, gifs.len().div_ceil(cols), |ui, rows| for row in rows {
+                            let start = row * cols;
+                            let end = (start + cols).min(gifs.len());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
-                                for g in row {
+                                for g in &gifs[start..end] {
                                     let (rect, resp) = ui.allocate_exact_size(tile, Sense::click());
                                     ui.painter().rect_filled(rect, 8, p.input);
                                     let hovered = resp.hovered();
@@ -2170,9 +2231,8 @@ impl Chat {
                                     }
                                 }
                             });
-                            ui.add_space(gap);
                         }
-                    });
+                    );
                 });
         });
         let pointer = ui.ctx().pointer_latest_pos().unwrap_or_default();
@@ -2316,6 +2376,8 @@ impl Chat {
         let mut row_action: Option<RowAction> = None;
         let previous_hover = self.hovered_message.take();
         let mut hovered_message = None;
+        let previous_anchor = self.history_anchor.take();
+        let mut next_anchor = None;
 
         ScrollArea::vertical().id_salt(cid).stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
             autoscroll(ui, cid, &mut self.auto_scroll);
@@ -2354,6 +2416,12 @@ impl Chat {
                 }
             });
 
+            let oldest = msgs.front().map(|message| message.id.as_str());
+            let restore = previous_anchor.as_ref().filter(|anchor| {
+                jump_message.is_none() && !scroll_to_bottom
+                    && oldest.is_some_and(|oldest| anchor.needs_restore(cid, oldest))
+            });
+            let viewport = ui.clip_rect();
             let editing = self.editing.clone();
             let mut prev: Option<(&str, i64)> = None;
             let mut prev_day: Option<NaiveDate> = None;
@@ -2374,7 +2442,7 @@ impl Chat {
                         None => true,
                     };
                 prev = Some((m.author.id.as_str(), ts));
-                let text = visible_text(m, store);
+                let text = visible_text(m);
                 let name_color = if Some(m.author.id.as_str()) == me { p.strong } else { theme::name_color(&m.author.id) };
                 let compact_time = (compact && settings.show_timestamps)
                     .then(|| local.map(|t| t.format("%H:%M").to_string()).unwrap_or_default());
@@ -2402,7 +2470,7 @@ impl Chat {
                             if let Some((_, draft)) = self.editing.as_mut() {
                                 let save = Frame::new().fill(p.input).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                                     let id = ui.make_persistent_id(("edit_message", &m.id));
-                                    let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && ui.memory(|memory| memory.has_focus(id));
+                                    let focused = self.client.bot_form.is_none() && self.component_menu.is_none() && !self.account_controls.is_open() && !self.server_manager.is_open() && self.poll_composer.is_none() && ui.memory(|memory| memory.has_focus(id));
                                     let save = consume_plain_enter(ui, focused);
                                     let edit = ui.add(
                                         TextEdit::multiline(draft)
@@ -2479,6 +2547,23 @@ impl Chat {
                 }
 
                 let rect = Rect::from_min_max(pos2(row_left, top - 2.0), pos2(row_right, ui.min_rect().bottom() + 2.0));
+                if let Some(oldest) = oldest {
+                    let offset = rect.top() - viewport.top();
+                    if let Some(anchor) = restore.filter(|anchor| anchor.message == m.id) {
+                        ui.scroll_with_delta_animation(
+                            vec2(0.0, anchor.from_viewport_top - offset), egui::style::ScrollAnimation::none(),
+                        );
+                        next_anchor = Some(HistoryAnchor {
+                            channel: cid.to_owned(), oldest: oldest.to_owned(), message: m.id.clone(),
+                            from_viewport_top: anchor.from_viewport_top,
+                        });
+                    } else if next_anchor.is_none() && rect.intersects(viewport) {
+                        next_anchor = Some(HistoryAnchor {
+                            channel: cid.to_owned(), oldest: oldest.to_owned(), message: m.id.clone(),
+                            from_viewport_top: offset,
+                        });
+                    }
+                }
                 if jump_message == Some(m.id.as_str()) {
                     ui.scroll_to_rect(rect, Some(Align::Center));
                     jumped = true;
@@ -2575,6 +2660,7 @@ impl Chat {
             }
         });
         self.hovered_message = hovered_message;
+        self.history_anchor = next_anchor;
         if jumped {
             self.jump_to_message = None;
         }
@@ -2628,6 +2714,7 @@ impl Chat {
                 self.emoji_for = Some(message_id);
                 self.emoji_anchor = anchor;
                 self.emoji_search.clear();
+                self.emoji_focus = true;
             }
         }
     }
@@ -2646,7 +2733,6 @@ impl Chat {
         pos.x = pos.x.max(screen.left() + 8.0);
 
         let Some(channel_id) = self.client.open.as_deref() else { return };
-        let query = self.emoji_search.trim().to_lowercase();
         let for_message = self.emoji_for.as_deref() == Some("");
 
         let mut chosen: Option<String> = None;
@@ -2669,8 +2755,9 @@ impl Chat {
                                     .desired_width(f32::INFINITY)
                                     .frame(Frame::NONE),
                             );
-                            r.request_focus();
+                            if std::mem::take(&mut self.emoji_focus) { r.request_focus(); }
                         });
+                        let query = self.emoji_search.trim().trim_matches(':').to_lowercase();
                         ui.add_space(6.0);
                         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                             let per_row = 8;
@@ -2686,14 +2773,9 @@ impl Chat {
                                 ui.label(RichText::new(&server.name).family(semibold()).color(p.muted));
                                 emoji_grid(ui, custom.len(), per_row, cell, |ui, i, rect| {
                                     let emoji = custom[i];
-                                    let url = crate::emoji::custom_url(&emoji.id, emoji.animated);
-                                    if let Some(uri) = images.media(&url, false) {
-                                        egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, rect.shrink(4.0));
-                                    } else {
-                                        ui.painter().with_clip_rect(rect.shrink(2.0)).text(rect.center(), Align2::CENTER_CENTER,
-                                            &emoji.name, FontId::proportional(9.0), p.muted);
-                                    }
-                                    emoji.name.clone()
+                                    let glyph = crate::emoji::Glyph::Custom { id: &emoji.id, animated: emoji.animated, name: &emoji.name };
+                                    glyph.paint(ui, images, rect.shrink(4.0), Look { images: true, animate: false });
+                                    glyph.title()
                                 }, |i| {
                                     let emoji = custom[i];
                                     if for_message { emoji.message_code() } else { format!("{}:{}", emoji.name, emoji.id) }
@@ -2701,12 +2783,12 @@ impl Chat {
                                 ui.add_space(6.0);
                             }
                             if !query.is_empty() {
-                                let unicode: Vec<_> = crate::emoji::SHORTCODES.iter()
-                                    .filter(|(name, _)| name.contains(&query)).take(64).collect();
+                                let unicode_query = query.replace(' ', "_");
+                                let unicode = crate::emoji::unicode_matches(&unicode_query, false, 64);
                                 if !unicode.is_empty() {
                                     ui.label(RichText::new("Emoji").family(semibold()).color(p.muted));
                                     emoji_grid(ui, unicode.len(), per_row, cell, |ui, i, rect| {
-                                        let (name, emoji) = *unicode[i];
+                                        let (name, emoji) = unicode[i];
                                         paint_unicode_emoji(ui, images, rect, emoji);
                                         name.to_string()
                                     }, |i| unicode[i].1.to_string(), &mut chosen);
@@ -2718,9 +2800,7 @@ impl Chat {
                             for (cat, list) in crate::emoji::CATEGORIES {
                                 ui.label(RichText::new(cat.to_uppercase()).size(10.5).family(semibold()).color(p.faint));
                                 emoji_grid(ui, list.len(), per_row, cell, |ui, i, rect| {
-                                    let e = list[i];
-                                    paint_unicode_emoji(ui, images, rect, e);
-                                    e.to_string()
+                                    paint_unicode_emoji(ui, images, rect, list[i])
                                 }, |i| list[i].to_string(), &mut chosen);
                                 ui.add_space(6.0);
                             }
@@ -2736,8 +2816,9 @@ impl Chat {
             && let (Some(cid), Some(msg)) = (self.client.open.clone(), self.emoji_for.take())
         {
             if msg.is_empty() {
-                self.input.push_str(&emoji);
-                self.focus_input = true;
+                let (start, end) = composer_selection(ui.ctx(), &self.input)
+                    .unwrap_or((self.input.len(), self.input.len()));
+                self.insert_composer_text(ui.ctx(), start..end, &emoji);
             } else {
                 self.client.react(cid, msg, emoji, true);
             }
@@ -2745,13 +2826,21 @@ impl Chat {
     }
 }
 
-fn paint_unicode_emoji(ui: &Ui, images: &mut Images, rect: Rect, emoji: &str) {
-    if let Some(url) = crate::emoji::twemoji_url(emoji)
-        && let Some(uri) = images.media(&url, false)
-    {
-        egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, rect.shrink(5.0));
+fn composer_selection(ctx: &egui::Context, draft: &str) -> Option<(usize, usize)> {
+    let id = egui::Id::unique("mimicord-composer");
+    let [start, end] = egui::TextEdit::load_state(ctx, id)?.cursor.char_range()?.sorted_cursors();
+    let to_byte = |cursor: egui::text::CCursor| draft.char_indices().nth(cursor.index.0)
+        .map_or(draft.len(), |(offset, _)| offset);
+    Some((to_byte(start), to_byte(end)))
+}
+
+fn paint_unicode_emoji(ui: &Ui, images: &mut Images, rect: Rect, emoji: &str) -> String {
+    if let Some(glyph) = crate::emoji::unicode_glyph(emoji) {
+        glyph.paint(ui, images, rect.shrink(5.0), Look { images: true, animate: false });
+        glyph.title()
     } else {
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, emoji, FontId::proportional(20.0), theme::p().text);
+        emoji.to_owned()
     }
 }
 
@@ -2867,12 +2956,16 @@ fn next_id<'a>(ids: &[&'a str], active: Option<&str>, forward: bool) -> Option<&
     }
 }
 
-fn visible_text(m: &Message, store: &Store) -> String {
+fn visible_text(m: &Message) -> Cow<'_, str> {
     let trimmed = m.content.trim();
     let only_media_link = !trimmed.is_empty()
         && !trimmed.contains(char::is_whitespace)
         && m.embeds.iter().any(|e| matches!(e.kind.as_str(), "gifv" | "image") && e.url.as_deref() == Some(trimmed));
-    if only_media_link { String::new() } else { render_content(m, store) }
+    if only_media_link {
+        Cow::Borrowed("")
+    } else {
+        boost_announcement(m).map_or_else(|| Cow::Borrowed(m.content.as_str()), Cow::Owned)
+    }
 }
 
 #[derive(Default)]
@@ -2937,18 +3030,13 @@ fn message_text(ui: &mut Ui, message: &Message, text: &str, images: &mut Images,
     }
     if look.images
         && message.edited_timestamp.is_none()
-        && let Some(emojis) = crate::emoji::custom_emoji_message(&message.content)
+        && let Some(emojis) = crate::emoji::emoji_message(&message.content)
     {
         ui.horizontal_wrapped(|ui| {
             for emoji in emojis {
-                let url = crate::emoji::custom_url(emoji.id, emoji.animated);
-                if let Some(uri) = images.media(&url, emoji.animated && look.animate) {
-                    ui.add(egui::Image::from_uri(uri).fit_to_exact_size(vec2(28.0, 28.0))
-                        .show_loading_spinner(false))
-                        .on_hover_text(format!(":{}:", emoji.name));
-                } else {
-                    ui.label(format!(":{}:", emoji.name));
-                }
+                let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                emoji.paint(ui, images, rect, look);
+                if response.hovered() { response.on_hover_text(emoji.title()); }
             }
         });
         return;
@@ -3043,7 +3131,7 @@ fn extras(ui: &mut Ui, m: &Message, images: &mut Images, look: Look, store: &Sto
         media::attachment(ui, images, look, a);
     }
     if let Some(poll) = &m.poll {
-        crate::poll::show(ui, poll, images, look);
+        crate::poll::show(ui, m, poll, images, look, store.me.as_ref().is_some_and(|user| !user.bot));
     }
     for e in &m.embeds {
         ui.add_space(4.0);
@@ -3247,10 +3335,12 @@ fn autoscroll(ui: &Ui, channel: &str, active: &mut Option<(String, Pos2)>) {
         && id == channel
     {
         let distance = pointer.y - anchor.y;
-        let speed = (distance.abs() - 8.0).max(0.0) * distance.signum() * 7.0;
-        ui.scroll_with_delta_animation(vec2(0.0, -speed * dt), egui::style::ScrollAnimation::none());
+        let speed = ((distance.abs() - 8.0).max(0.0) * 7.0).min(2400.0);
+        if speed > 0.0 {
+            ui.scroll_with_delta_animation(vec2(0.0, -distance.signum() * speed * dt.min(0.05)), egui::style::ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
         ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
-        ui.ctx().request_repaint();
     }
 }
 
@@ -3691,6 +3781,62 @@ mod interaction_tests {
             }
             _ => None,
         }).collect()
+    }
+
+    #[test]
+    fn tab_completes_an_emoji_inside_a_unicode_draft() {
+        let mut fixture = Fixture::new();
+        fixture.chat.input = "👋 Try (:hedge:) later".into();
+        fixture.chat.focus_input = true;
+        fixture.draw(vec![]);
+        let id = egui::Id::unique("mimicord-composer");
+        let mut state = egui::TextEdit::load_state(&fixture.context, id).unwrap();
+        let cursor = egui::text::CCursor::new("👋 Try (:hed".chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+        state.store(&fixture.context, id);
+        fixture.draw(vec![Event::Key {
+            key: Key::Tab, physical_key: Some(Key::Tab), pressed: true, repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(fixture.chat.input, "👋 Try (🦔) later");
+    }
+
+    #[test]
+    fn loading_older_history_keeps_the_same_message_at_the_viewport_top() {
+        let mut fixture = Fixture::new();
+        let messages = |ids: std::ops::Range<u32>| ids.rev().map(|id| {
+            serde_json::from_value(json!({
+                "id":id.to_string(), "channel_id":"200", "content":format!("Message {id}"),
+                "author":{"id":"300","username":"Fixture author"},
+                "timestamp":"2026-01-01T00:00:00+00:00",
+            })).unwrap()
+        }).collect();
+        fixture.chat.client.store.add_history("200", messages(400..500), false);
+        fixture.draw(vec![]);
+        fixture.draw(vec![Event::PointerMoved(pos2(950.0, 350.0)),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 600.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE }]);
+        for _ in 0..25 { fixture.draw(vec![]); }
+        let anchor = fixture.chat.history_anchor.as_ref().unwrap();
+        let id = anchor.message.clone();
+        let offset = anchor.from_viewport_top;
+        fixture.chat.client.store.add_history("200", messages(375..400), true);
+        for _ in 0..3 { fixture.draw(vec![]); }
+        let anchor = fixture.chat.history_anchor.as_ref().unwrap();
+        assert_eq!(anchor.message, id);
+        assert!((anchor.from_viewport_top - offset).abs() < 1.0);
+    }
+
+    #[test]
+    fn prepended_history_anchors_only_the_current_channel() {
+        let anchor = HistoryAnchor {
+            channel: "200".into(), oldest: "400".into(), message: "410".into(),
+            from_viewport_top: -12.0,
+        };
+        assert!(anchor.needs_restore("200", "300"));
+        assert!(!anchor.needs_restore("201", "300"));
+        assert!(!anchor.needs_restore("200", "401"));
     }
 
     #[test]

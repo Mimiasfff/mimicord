@@ -214,6 +214,7 @@ pub fn attachment(ui: &mut Ui, images: &mut Images, look: Look, a: &Attachment) 
         ui.label(RichText::new(&a.filename).small().color(p.muted));
         return;
     }
+    if images.show_audio(ui, a) { return; }
     // Other files: a card with name and size.
     Frame::new().fill(p.input).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
         ui.set_max_width(MAX.x);
@@ -306,7 +307,7 @@ pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed, store: &mi
         }
         return;
     }
-    if e.kind == "image" {
+    if e.kind == "image" && preview.is_some() {
         if let Some(m) = preview {
             let size = fit(m.width.unwrap_or(400), m.height.unwrap_or(300), MAX);
             let full = if page.is_empty() { &m.url } else { page };
@@ -331,7 +332,8 @@ pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed, store: &mi
         || e.provider.is_some()
         || !e.fields.is_empty()
         || has_footer;
-    if !has_text && preview.is_none() && !is_video {
+    let preview_url = web_link(page).then(|| reqwest::Url::parse(page).ok()).flatten();
+    if !has_text && preview.is_none() && !is_video && preview_url.is_none() {
         return;
     }
     let bar = e
@@ -369,6 +371,13 @@ pub fn embed(ui: &mut Ui, images: &mut Images, look: Look, e: &Embed, store: &mi
                         open(ui, page);
                     }
                 }
+            }
+            if e.title.as_deref().is_none_or(str::is_empty)
+                && let Some(url) = &preview_url
+                && let Some(host) = url.host_str()
+                && ui.link(host).clicked()
+            {
+                open(ui, page);
             }
             if let Some(d) = &e.description {
                 let short: String = d.chars().take(4096).collect();
@@ -626,23 +635,14 @@ pub fn reactions(ui: &mut Ui, images: &mut Images, look: Look, list: &[Reaction]
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                        let img = match &r.emoji.id {
-                            Some(id) => {
-                                let url = crate::emoji::custom_url(id, r.emoji.animated);
-                                images
-                                    .media(&url, r.emoji.animated && look.animate)
-                                    .filter(|_| look.images)
-                            }
-                            None => crate::emoji::twemoji_url(&name).and_then(|u| images.media(&u, false)).filter(|_| look.images),
+                        let glyph = match r.emoji.id.as_deref() {
+                            Some(id) => Some(crate::emoji::Glyph::Custom { id, name: &name, animated: r.emoji.animated }),
+                            None => crate::emoji::unicode_glyph(&name),
                         };
-                        match img {
-                            Some(uri) => egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, rect),
-                            None if r.emoji.id.is_none() => {
-                                ui.painter().text(rect.center(), Align2::CENTER_CENTER, &name, FontId::proportional(15.0), p.text);
-                            }
-                            None => {
-                                ui.painter().text(rect.center(), Align2::CENTER_CENTER, ":", FontId::proportional(14.0), p.muted);
-                            }
+                        if let Some(glyph) = glyph {
+                            glyph.paint(ui, images, rect, look);
+                        } else {
+                            ui.painter().with_clip_rect(rect).text(rect.center(), Align2::CENTER_CENTER, &name, FontId::proportional(15.0), p.text);
                         }
                         let color = if r.me { p.strong } else { p.muted };
                         ui.label(RichText::new(r.count.to_string()).small().family(semibold()).color(color));
@@ -651,7 +651,12 @@ pub fn reactions(ui: &mut Ui, images: &mut Images, look: Look, list: &[Reaction]
                 .response
                 .interact(Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if r.me { "Click to remove your reaction" } else { "Click to react" });
+                .on_hover_text(match (r.emoji.id.is_some(), r.me) {
+                    (true, true) => format!(":{name}: · Remove reaction"),
+                    (true, false) => format!(":{name}: · React"),
+                    (false, true) => format!("{name} · Remove reaction"),
+                    (false, false) => format!("{name} · React"),
+                });
             if resp.clicked() {
                 clicked = Some((reaction_api(r), !r.me));
             }

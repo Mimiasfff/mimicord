@@ -31,6 +31,8 @@ enum Page {
     Boosts,
     Channels,
     Roles,
+    Permissions,
+    Audit,
     Bans,
 }
 
@@ -41,8 +43,12 @@ struct Panel {
     overview: Option<Overview>,
     branding: Branding,
     boosters: Option<Vec<(String, usize)>>,
+    powerups: crate::boost_ui::Powerups,
     edit: Option<Edit>,
     channels: Option<Vec<Channel>>,
+    permissions: crate::server_permissions::Editor,
+    audit: Option<Vec<(String, String)>>,
+    audit_before: Option<String>,
     bans: Option<Vec<BanEntry>>,
     after: Option<String>,
 }
@@ -114,6 +120,7 @@ impl MemberAction {
 }
 
 enum Update {
+    Audit(String, Result<mimicord::server_admin::AuditLog, String>),
     Boosters(String, Result<Vec<mimicord::boosts::GuildBooster>, String>),
     Channels(String, Result<Vec<Channel>, String>),
     Bans(String, Result<Vec<BanEntry>, String>),
@@ -170,8 +177,12 @@ impl ServerManager {
             overview: None,
             branding: Branding::default(),
             boosters: None,
+            powerups: Default::default(),
             edit: None,
             channels: None,
+            permissions: crate::server_permissions::Editor::default(),
+            audit: None,
+            audit_before: None,
             bans: None,
             after: None,
         });
@@ -318,6 +329,54 @@ impl ServerManager {
         };
         self.job = None;
         match update {
+            Update::Audit(guild, result) => match result {
+                Ok(log) => {
+                    if let Some(panel) = &mut self.panel
+                        && panel.guild == guild
+                    {
+                        panel.audit_before = (log.audit_log_entries.len() == 50)
+                            .then(|| log.audit_log_entries.last().map(|entry| entry.id.clone()))
+                            .flatten();
+                        let rows = panel.audit.get_or_insert_default();
+                        for entry in log.audit_log_entries {
+                            let actor = entry
+                                .user_id
+                                .as_deref()
+                                .map(|id| {
+                                    log.users
+                                        .iter()
+                                        .find(|user| user.id == id)
+                                        .map(|user| user.display())
+                                        .or_else(|| client.store.users.get(id).map(String::as_str))
+                                        .unwrap_or(id)
+                                })
+                                .unwrap_or("Discord");
+                            let when = chrono::DateTime::from_timestamp_millis(
+                                ((sf(&entry.id) >> 22) + 1_420_070_400_000) as i64,
+                            )
+                            .map(|date| {
+                                date.with_timezone(&chrono::Local)
+                                    .format("%d %b %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                            let target = entry
+                                .target_id
+                                .as_deref()
+                                .map_or(String::new(), |id| format!(" · Target {id}"));
+                            let reason = entry
+                                .reason
+                                .as_deref()
+                                .map_or(String::new(), |reason| format!(" · {reason}"));
+                            rows.push((
+                                format!("{} · {actor}", entry.label()),
+                                format!("{when}{target}{reason}"),
+                            ));
+                        }
+                    }
+                }
+                Err(error) => self.feedback = Some((false, error)),
+            },
             Update::Boosters(guild, result) => match result {
                 Ok(boosters) => {
                     if let Some(panel) = &mut self.panel
@@ -404,6 +463,13 @@ impl ServerManager {
                         match &action {
                             ServerAction::CreateChannel { .. }
                             | ServerAction::RenameChannel { .. } => panel.channels = None,
+                            ServerAction::ChannelOverride { .. } => {
+                                panel.channels = None;
+                                panel.permissions = Default::default();
+                            }
+                            ServerAction::RolePermissions { .. } => {
+                                panel.permissions = Default::default();
+                            }
                             ServerAction::Unban { user } => {
                                 if let Some(bans) = &mut panel.bans {
                                     bans.retain(|ban| ban.user.id != *user);
@@ -418,6 +484,7 @@ impl ServerManager {
                             | ServerAction::BrandImage { .. }
                             | ServerAction::Vanity { .. }
                             | ServerAction::BoostHeader { .. }
+                            | ServerAction::RolePermissions { .. }
                             | ServerAction::CreateRole { .. }
                             | ServerAction::RenameRole { .. }
                     ) {
@@ -511,7 +578,13 @@ impl ServerManager {
         let wake = ctx.clone();
         self.feedback = None;
         rt.spawn(async move {
-            let event = if page == Page::Boosts {
+            let event = if page == Page::Audit {
+                let result = http
+                    .audit_log(&guild, after.as_deref())
+                    .await
+                    .map_err(|error| error.to_string());
+                Update::Audit(guild, result)
+            } else if page == Page::Boosts {
                 let result = http
                     .guild_boosters(&guild)
                     .await
@@ -574,9 +647,15 @@ impl ServerManager {
                                 (Page::Boosts, "Boosts"),
                                 (Page::Channels, "Channels"),
                                 (Page::Roles, "Roles"),
+                                (Page::Permissions, "Permissions"),
+                                (Page::Audit, "Audit Log"),
                                 (Page::Bans, "Bans"),
                             ] {
-                                if page == Page::Bans && !access.allows(BAN) {
+                                if (page == Page::Bans && !access.allows(BAN))
+                                    || (page == Page::Audit
+                                        && !access.allows(mimicord::server_admin::VIEW_AUDIT_LOG))
+                                    || (page == Page::Permissions && !access.allows(ROLES))
+                                {
                                     continue;
                                 }
                                 let previous = panel.page;
@@ -639,6 +718,7 @@ impl ServerManager {
                                             panel.page = Page::Branding;
                                         }
                                         if !client.bot {
+                                            panel.powerups.show(ui, client, access);
                                             ui.separator();
                                             if ui
                                                 .add_enabled(
@@ -793,6 +873,53 @@ impl ServerManager {
                                             });
                                         }
                                     }
+                                    Page::Permissions => {
+                                        submit = panel.permissions.show(
+                                            ui,
+                                            access,
+                                            panel.channels.as_deref(),
+                                            busy,
+                                        );
+                                        if panel.channels.is_none()
+                                            && ui
+                                                .add_enabled(!busy, Button::new("Load channels"))
+                                                .clicked()
+                                        {
+                                            load = Some((Page::Channels, None));
+                                        }
+                                    }
+                                    Page::Audit => {
+                                        if let Some(rows) = &panel.audit {
+                                            if rows.is_empty() {
+                                                ui.label("No audit entries.");
+                                            }
+                                            for (title, detail) in rows {
+                                                row_surface(ui, |ui| {
+                                                    ui.label(RichText::new(title).strong());
+                                                    ui.label(
+                                                        RichText::new(detail)
+                                                            .small()
+                                                            .color(theme::p().muted),
+                                                    );
+                                                });
+                                            }
+                                            if let Some(before) = &panel.audit_before
+                                                && ui
+                                                    .add_enabled(
+                                                        !busy,
+                                                        Button::new("Load older entries"),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                load = Some((Page::Audit, Some(before.clone())));
+                                            }
+                                        } else if ui
+                                            .add_enabled(!busy, Button::new("Load audit log"))
+                                            .clicked()
+                                        {
+                                            load = Some((Page::Audit, None));
+                                        }
+                                    }
                                     Page::Bans => {
                                         if let Some(bans) = &panel.bans {
                                             if bans.is_empty() {
@@ -857,6 +984,9 @@ impl ServerManager {
             self.feedback = None;
             if let Some(panel) = &mut self.panel {
                 panel.overview = None;
+                panel.permissions = crate::server_permissions::Editor::default();
+                panel.audit = None;
+                panel.audit_before = None;
                 panel.branding = Branding::default();
                 panel.boosters = None;
                 panel.channels = None;
@@ -1074,6 +1204,12 @@ fn server_search(ui: &mut Ui, panel: &mut Panel, access: &ServerAccess) -> (bool
         ),
         (Page::Channels, "Channels", "create rename categories voice"),
         (Page::Roles, "Roles", "create rename hierarchy"),
+        (
+            Page::Permissions,
+            "Permissions",
+            "role channel overrides access",
+        ),
+        (Page::Audit, "Audit Log", "history moderation activity"),
         (Page::Bans, "Bans", "unban moderation blocked"),
     ];
     let enter = (response.has_focus() || response.lost_focus())
@@ -1086,6 +1222,9 @@ fn server_search(ui: &mut Ui, panel: &mut Panel, access: &ServerAccess) -> (bool
         .show(ui, |ui| {
             for (page, label, aliases) in matches {
                 if (page == Page::Bans && !access.allows(BAN))
+                    || (page == Page::Permissions && !access.allows(ROLES))
+                    || (page == Page::Audit
+                        && !access.allows(mimicord::server_admin::VIEW_AUDIT_LOG))
                     || !crate::settings::search_matches(&panel.query, &format!("{label} {aliases}"))
                 {
                     continue;
@@ -1112,7 +1251,10 @@ fn server_search(ui: &mut Ui, panel: &mut Panel, access: &ServerAccess) -> (bool
         panel.query.clear();
         panel.page = page;
         panel.edit = None;
-        if !matches!(page, Page::Channels | Page::Roles | Page::Bans) {
+        if !matches!(
+            page,
+            Page::Channels | Page::Roles | Page::Permissions | Page::Audit | Page::Bans
+        ) {
             crate::settings::jump_to_setting(ui, label);
         }
         ui.ctx().request_repaint();

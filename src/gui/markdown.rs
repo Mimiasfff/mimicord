@@ -116,9 +116,20 @@ fn inline(mut source: &str, style: &Style, output: &mut Vec<Span>, depth: usize)
         return;
     }
     while !source.is_empty() {
+        if style.link.is_none()
+            && let Some(url) = bare_link(source)
+        {
+            let link = Style { link: Some(url.to_owned()), ..style.clone() };
+            push(output, url, &link);
+            source = &source[url.len()..];
+            continue;
+        }
         let next = source
             .find(['\\', '<', '[', '*', '_', '~', '|', '`'])
-            .unwrap_or(source.len());
+            .into_iter()
+            .chain(source.find("https://").filter(|index| *index > 0))
+            .chain(source.find("http://").filter(|index| *index > 0))
+            .min().unwrap_or(source.len());
         if next > 0 {
             push(output, &source[..next], style);
             source = &source[next..];
@@ -208,6 +219,23 @@ fn inline(mut source: &str, style: &Style, output: &mut Vec<Span>, depth: usize)
     }
 }
 
+fn bare_link(source: &str) -> Option<&str> {
+    if !(source.starts_with("https://") || source.starts_with("http://")) { return None; }
+    let end = source.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(source.len());
+    let mut url = &source[..end];
+    loop {
+        let trimmed = url.trim_end_matches(['.', ',', '!', '?', ';', ':']);
+        url = trimmed;
+        let Some((open, close)) = [('(', ')'), ('[', ']'), ('{', '}')]
+            .into_iter()
+            .find(|(_, close)| url.ends_with(*close))
+        else { break };
+        if url.matches(close).count() <= url.matches(open).count() { break; }
+        url = &url[..url.len() - close.len_utf8()];
+    }
+    is_http(url).then_some(url)
+}
+
 fn matching_end(text: &str, marker: &str) -> Option<usize> {
     text.match_indices(marker).find_map(|(at, _)| {
         if at == 0 || text[..at].contains('\n') {
@@ -229,12 +257,23 @@ fn matching_end(text: &str, marker: &str) -> Option<usize> {
 fn is_http(value: &str) -> bool {
     !value.chars().any(char::is_whitespace)
         && reqwest::Url::parse(value)
-            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                && url.username().is_empty() && url.password().is_none())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_links_keep_balanced_parentheses_and_leave_punctuation_as_text() {
+        let spans = spans("See (https://example.test/a_(b)). `https://example.test/code`");
+        let links: Vec<_> = spans.iter().filter_map(|span| span.style.link.as_deref()).collect();
+        assert_eq!(links, ["https://example.test/a_(b)"]);
+        assert!(spans.iter().any(|span| span.text.contains("). ")));
+        assert!(spans.iter().any(|span| span.style.code && span.text.contains("/code")));
+        assert!(bare_link("https://someone@example.test/").is_none());
+    }
 
     #[test]
     fn renders_quotes_lists_and_fences_as_blocks() {

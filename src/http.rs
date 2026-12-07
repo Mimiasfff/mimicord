@@ -195,6 +195,21 @@ impl Http {
     }
 
 
+    pub async fn spotify_connection(&self) -> Result<Option<(String, bool)>> {
+        #[derive(serde::Deserialize)]
+        struct Connection {
+            #[serde(rename = "type")]
+            kind: String,
+            name: String,
+            #[serde(default)]
+            show_activity: bool,
+        }
+        let connections: Vec<Connection> = self.send(self.client.get(format!("{API}/users/@me/connections")))
+            .await?.json().await?;
+        Ok(connections.into_iter().find(|connection| connection.kind == "spotify")
+            .map(|connection| (connection.name, connection.show_activity)))
+    }
+
     pub async fn guild_boosters(&self, guild: &str) -> Result<Vec<crate::boosts::GuildBooster>> {
         if crate::model::sf(guild) == 0 { bail!("Unknown server."); }
         Ok(self.send(self.client.get(format!("{API}/guilds/{guild}/premium/subscriptions")))
@@ -218,6 +233,50 @@ impl Http {
         Ok(())
     }
 
+    pub async fn guild_powerups(&self, guild: &str) -> Result<Vec<crate::boosts::Powerup>> {
+        if crate::model::sf(guild) == 0 { bail!("Unknown server."); }
+        let (catalog, applied) = tokio::try_join!(
+            self.send(self.client.get(crate::boosts::powerup_url(API, guild))),
+            self.send(self.client.get(format!("{API}/guilds/{guild}/powerups"))),
+        )?;
+        let (catalog, applied): (Vec<Value>, Vec<Value>) = tokio::try_join!(catalog.json(), applied.json())?;
+        Ok(crate::boosts::powerups(&catalog, &applied))
+    }
+
+    pub async fn change_guild_powerup(&self, guild: &str, actor: &str, sku: &str, cost: u64, remove: Option<&str>) -> Result<()> {
+        let (access, perks) = tokio::try_join!(self.server_access(guild, actor), self.guild_powerups(guild))?;
+        if !access.allows(crate::server_admin::GUILD) { bail!("Manage Server is required."); }
+        let perk = perks.iter().find(|perk| perk.sku == sku && perk.cost == cost)
+            .ok_or_else(|| anyhow::anyhow!("This perk changed. Refresh boost perks."))?;
+        let url = format!("{API}/guilds/{guild}/skus/{sku}");
+        let request = if let Some(id) = remove {
+            if !perk.entitlements.iter().any(|entitlement| entitlement == id) {
+                bail!("This perk allocation changed. Refresh boost perks.");
+            }
+            self.client.delete(format!("{url}?entitlement_id={id}"))
+        } else {
+            if perk.entitlements.len() >= perk.limit { bail!("This perk is already at its limit."); }
+            self.client.post(url).json(&json!({}))
+        };
+        self.send(request).await?;
+        Ok(())
+    }
+
+    pub async fn remove_existing_boost(&self, slot: &str, guild: &str, subscription: &str) -> Result<()> {
+        if [slot, guild, subscription].into_iter().any(|id| crate::model::sf(id) == 0) {
+            bail!("Unknown boost or server.");
+        }
+        if !self.boost_slots().await?.iter().any(|item| {
+            item.id == slot && item.removable(chrono::Utc::now()).is_some_and(|boost| {
+                boost.guild_id == guild && boost.id.as_deref() == Some(subscription)
+            })
+        }) {
+            bail!("This boost assignment changed or is on cooldown. Refresh your boosts.");
+        }
+        self.send(self.client.delete(format!("{API}/guilds/{guild}/premium/subscriptions/{subscription}"))).await?;
+        Ok(())
+    }
+
     pub async fn server_access(&self, guild: &str, actor: &str) -> Result<crate::server_admin::ServerAccess> {
         use crate::server_admin::{Member, Server, ServerAccess};
         if [guild, actor].into_iter().any(|id| crate::model::sf(id) == 0) {
@@ -231,6 +290,16 @@ impl Http {
         if server.id != guild { bail!("Discord returned a different server."); }
         let member: Member = member.json().await?;
         Ok(ServerAccess { server, actor: actor.to_owned(), member })
+    }
+
+    pub async fn audit_log(&self, guild: &str, before: Option<&str>) -> Result<crate::server_admin::AuditLog> {
+        if crate::model::sf(guild) == 0 { bail!("Unknown server."); }
+        let mut url = format!("{API}/guilds/{guild}/audit-logs?limit=50");
+        if let Some(before) = before.filter(|id| crate::model::sf(id) != 0) {
+            url.push_str("&before=");
+            url.push_str(before);
+        }
+        Ok(self.send(self.client.get(url)).await?.json().await?)
     }
 
     pub async fn server_channels(&self, guild: &str) -> Result<Vec<crate::model::Channel>> {
@@ -270,7 +339,7 @@ impl Http {
             }
         }
 
-        if !matches!(action, ServerAction::DeleteMessage { .. } | ServerAction::RenameChannel { .. })
+        if !matches!(action, ServerAction::DeleteMessage { .. } | ServerAction::RenameChannel { .. } | ServerAction::ChannelOverride { .. })
             && !access.allows(permission)
         {
             bail!("You do not have permission for this server action.");
@@ -287,6 +356,37 @@ impl Http {
         let valid_name = |name: &str, max: usize| !name.trim().is_empty()
             && name.chars().count() <= max && !name.chars().any(char::is_control);
         let request = match action {
+            ServerAction::RolePermissions { id, original, value } => {
+                let role = access.server.roles.iter().find(|role| role.id == id && access.can_edit_permissions(role))
+                    .ok_or_else(|| anyhow::anyhow!("You cannot edit this role."))?;
+                let current: u128 = role.permissions.parse()?;
+                let changed = original ^ value;
+                if changed == 0 || changed & (current ^ original) != 0
+                    || !can_change_flags(changed, crate::server_admin::ROLE_FLAGS, |flag| access.allows(flag))
+                { bail!("These permissions changed or are outside your authority. Refresh and try again."); }
+                let merged = (current & !changed) | (value & changed);
+                self.client.patch(format!("{API}/guilds/{guild}/roles/{id}"))
+                    .json(&json!({"permissions":merged.to_string()}))
+            }
+            ServerAction::ChannelOverride { channel, role, original, value } => {
+                use crate::server_admin::{CHANNEL_FLAGS, OverwriteBits, ROLES};
+                let record = get_channel(channel.clone()).await?;
+                let target = access.server.roles.iter().find(|target| target.id == role && !target.managed)
+                    .ok_or_else(|| anyhow::anyhow!("This role isn’t editable."))?;
+                if !access.channel_allows(&record.permission_overwrites, ROLES)
+                    || (target.id != guild && !access.can_edit_role(target))
+                { bail!("You cannot edit this channel’s permissions for that role."); }
+                let current = OverwriteBits::current(&record, &role);
+                let changed = value.changes(original);
+                if changed == 0 || changed & current.changes(original) != 0 || value.allow & value.deny != 0
+                    || !can_change_flags(changed, CHANNEL_FLAGS, |flag| access.allows(flag) || access.channel_allows(&record.permission_overwrites, flag))
+                { bail!("These overrides changed or are outside your authority. Refresh and try again."); }
+                let allow = (current.allow & !changed) | (value.allow & changed);
+                let deny = (current.deny & !changed) | (value.deny & changed);
+                let url = format!("{API}/channels/{channel}/permissions/{role}");
+                if allow == 0 && deny == 0 { self.client.delete(url) }
+                else { self.client.put(url).json(&json!({"type":0,"allow":allow.to_string(),"deny":deny.to_string()})) }
+            }
             ServerAction::BoostHeader { show } => {
                 self.client.patch(format!("{API}/guilds/{guild}"))
                     .json(&json!({ "premium_progress_bar_enabled": show }))
@@ -428,6 +528,18 @@ impl Http {
     }
 
     /// Sends a message, optionally as a reply to `reply_to` (a message id).
+    pub async fn create_poll(&self, channel: &str, draft: &crate::model::PollDraft) -> Result<Message> {
+        let poll = draft.payload().ok_or_else(|| anyhow::anyhow!("Check the poll question, answers, and duration."))?;
+        Ok(self.send(self.client.post(format!("{API}/channels/{channel}/messages"))
+            .json(&json!({"poll":poll}))).await?.json().await?)
+    }
+
+    pub async fn vote_poll(&self, channel: &str, message: &str, answers: &[u32]) -> Result<()> {
+        self.send(self.client.put(format!("{API}/channels/{channel}/polls/{message}/answers/@me"))
+            .json(&json!({"answer_ids":answers}))).await?;
+        Ok(())
+    }
+
     pub async fn send_message(&self, channel_id: &str, content: &str, reply_to: Option<&str>) -> Result<Message> {
         let url = format!("{API}/channels/{channel_id}/messages");
         let mut body = json!({ "content": content });
@@ -571,6 +683,11 @@ impl Http {
 }
 
 /// Percent-encodes everything except unreserved URL characters (for emoji in paths).
+fn can_change_flags(bits: u128, flags: &[(&str, u128)], allowed: impl Fn(u128) -> bool) -> bool {
+    let permitted = flags.iter().filter(|(_, flag)| allowed(*flag)).fold(0, |acc, (_, flag)| acc | flag);
+    bits & !permitted == 0
+}
+
 fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {

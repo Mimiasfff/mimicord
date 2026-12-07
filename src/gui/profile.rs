@@ -195,7 +195,9 @@ fn card(
 
         if let Some(bio) = profile.and_then(|pr| pr.bio.as_deref()).filter(|t| !t.trim().is_empty()) {
             section(ui, "ABOUT ME");
-            ui.label(RichText::new(bio).color(p.text));
+            crate::message_text::show_fragment(
+                ui, bio, images, crate::media::Look { images: true, animate: false }, store,
+            );
         }
 
         if let Some(track) = presence.and_then(|pr| pr.spotify.as_ref()) {

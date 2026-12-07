@@ -50,8 +50,18 @@ pub fn show(
     render(ui, &message.content, images, look, store, options);
 }
 
-pub(crate) fn show_fragment(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Store) {
-    let options = TextOptions { id: ui.next_auto_id(), broadcast: false, edited: false };
+pub(crate) fn show_fragment(
+    ui: &mut Ui,
+    text: &str,
+    images: &mut Images,
+    look: Look,
+    store: &Store,
+) {
+    let options = TextOptions {
+        id: ui.next_auto_id(),
+        broadcast: false,
+        edited: false,
+    };
     render(ui, text, images, look, store, options);
 }
 
@@ -61,7 +71,14 @@ struct TextOptions {
     edited: bool,
 }
 
-fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Store, options: TextOptions) {
+fn render(
+    ui: &mut Ui,
+    text: &str,
+    images: &mut Images,
+    look: Look,
+    store: &Store,
+    options: TextOptions,
+) {
     let palette = theme::p();
     let font_id = TextStyle::Body.resolve(ui.style());
     let normal = TextFormat {
@@ -76,9 +93,9 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
     let mut actions = Vec::new();
     let mut job = LayoutJob::default();
 
-    let spans = ui.ctx().memory_mut(|memory| {
-        memory.caches.cache::<MarkdownCache>().get(text).clone()
-    });
+    let spans = ui
+        .ctx()
+        .memory_mut(|memory| memory.caches.cache::<MarkdownCache>().get(text).clone());
     for (index, span) in spans.iter().enumerate() {
         let style = &span.style;
         let spoiler = egui::Id::unique(("spoiler", options.id, index, &span.text));
@@ -150,17 +167,20 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
                         let offset = job.text.chars().count();
                         job.append(&label, 0.0, mention.clone());
                         actions.push((
-                            offset..job.text.chars().count(), spoiler, false, None, Some(id.to_owned()),
+                            offset..job.text.chars().count(),
+                            spoiler,
+                            false,
+                            None,
+                            Some(id.to_owned()),
                         ));
                     }
                     MessagePart::Text(value) => {
                         let mut start = 0;
                         if let Some(marker) = marker.filter(|_| look.images) {
                             for (offset, grapheme) in value.grapheme_indices(true) {
-                                if !grapheme.is_ascii() && !grapheme.contains('\u{fe0e}')
-                                    && let Some(emoji) = emojis::get(grapheme)
-                                    && let Some(url) = emoji::twemoji_url(emoji.as_str())
-                                    && let Some(uri) = inline_texture(ui, images, &url, false)
+                                if !grapheme.is_ascii()
+                                    && !grapheme.contains('\u{fe0e}')
+                                    && let Some(glyph) = emoji::unicode_glyph(grapheme)
                                 {
                                     append_text(
                                         &mut job,
@@ -169,7 +189,7 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
                                         &mention,
                                         options.broadcast,
                                     );
-                                    append_emoji(&mut job, &mut inline, marker, uri, &format);
+                                    append_emoji(&mut job, &mut inline, marker, glyph, &format);
                                     start = offset + grapheme.len();
                                 }
                             }
@@ -184,11 +204,14 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
                     }
                     MessagePart::CustomEmoji { name, id, animated } => {
                         if let Some(marker) = marker.filter(|_| look.images) {
-                            let url = emoji::custom_url(id, animated);
-                            if let Some(uri) = inline_texture(ui, images, &url, animated && look.animate) {
-                                append_emoji(&mut job, &mut inline, marker, uri, &format);
-                                continue;
-                            }
+                            append_emoji(
+                                &mut job,
+                                &mut inline,
+                                marker,
+                                emoji::Glyph::Custom { id, name, animated },
+                                &format,
+                            );
+                            continue;
                         }
                         job.append(&format!(":{name}:"), 0.0, format.clone());
                     }
@@ -262,41 +285,29 @@ fn render(ui: &mut Ui, text: &str, images: &mut Images, look: Look, store: &Stor
     for row in &galley.rows {
         for glyph in &row.glyphs {
             if Some(glyph.chr) == marker
-                && let Some(uri) = inline.next()
+                && let Some(emoji) = inline.next()
             {
                 let size = glyph.font_height.min(row.size.y).min(glyph.advance_width);
                 let center = origin
                     + row.pos.to_vec2()
                     + vec2(glyph.pos.x + glyph.advance_width * 0.5, row.size.y * 0.5);
                 let rect = Rect::from_center_size(center, vec2(size, size));
-                if ui.is_rect_visible(rect) {
-                    egui::Image::from_uri(uri).show_loading_spinner(false).paint_at(ui, rect);
-                }
+                emoji.paint(ui, images, rect, look);
             }
         }
     }
 }
-/// Keep the textual fallback until a texture can actually be painted.
-fn inline_texture(ui: &Ui, images: &mut Images, url: &str, animate: bool) -> Option<String> {
-    let uri = images.media(url, animate)?;
-    let image = egui::Image::from_uri(uri.as_str());
-    match image.load_for_size(ui.ctx(), vec2(20.0, 20.0)) {
-        Ok(egui::load::TexturePoll::Ready { .. }) => Some(uri),
-        _ => None,
-    }
-}
-
-fn append_emoji(
+fn append_emoji<'a>(
     job: &mut LayoutJob,
-    inline: &mut Vec<String>,
+    inline: &mut Vec<emoji::Glyph<'a>>,
     marker: char,
-    uri: String,
+    emoji: emoji::Glyph<'a>,
     format: &TextFormat,
 ) {
     let mut placeholder = format.clone();
     placeholder.color = Color32::TRANSPARENT;
     job.append(marker.encode_utf8(&mut [0; 4]), 0.0, placeholder);
-    inline.push(uri);
+    inline.push(emoji);
 }
 
 fn append_text(

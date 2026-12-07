@@ -54,6 +54,8 @@ pub struct Settings {
     pub save_token: bool,
     /// Share this PC's game & Spotify activity to Discord (user accounts only).
     pub share_activity: bool,
+    pub custom_activity: String,
+    pub custom_activity_owner: Option<String>,
     pub keybinds: Vec<crate::keybinds::Binding>,
 }
 
@@ -84,6 +86,8 @@ impl Default for Settings {
             close_to_tray: true,
             save_token: false,
             share_activity: false,
+            custom_activity: String::new(),
+            custom_activity_owner: None,
             keybinds: crate::keybinds::defaults(),
         }
     }
@@ -527,6 +531,8 @@ fn reveal_search_match(ui: &mut Ui, label: &str) {
 pub fn settings_ui(
     ui: &mut Ui, s: &mut Settings, account: &str, max_h: f32,
     client: &mimicord::client::Client, boosts: &mut crate::boost_ui::MyBoosts,
+    spotify: &mut crate::activity::SpotifyConnection,
+    rich_presence: &mut crate::rich_presence::Editor,
 ) -> bool {
     let mut logout = false;
     let p = theme::p();
@@ -666,7 +672,32 @@ pub fn settings_ui(
                     settings_section(ui, "Notifications and activity");
                     toggle_row(ui, "Desktop notifications", "Notify me about DMs and mentions.", &mut s.notifications, true);
                     toggle_row(ui, "Close to tray", "Keep Mimicord running when the window closes.", &mut s.close_to_tray, true);
-                    toggle_row(ui, "Share game and Spotify activity", "Show what you’re playing to others on Discord. Windows user accounts only.", &mut s.share_activity, true);
+                    toggle_row(ui, "Share game and Spotify activity", "Detect games and Spotify on this Windows PC.", &mut s.share_activity, cfg!(windows) && !client.bot);
+                    if !client.bot && let Some(account) = client.store.my_id() {
+                        let current = if s.custom_activity_owner.as_deref() == Some(account) { s.custom_activity.clone() } else { String::new() };
+                        setting_row(ui, "Custom playing activity", "Sets the playing label sent in your Discord presence.", |ui| {
+                            let id = ui.make_persistent_id(("custom_activity_draft", client.store.my_id()));
+                            let mut draft = ui.data(|data| data.get_temp::<String>(id))
+                                .unwrap_or_else(|| current.clone());
+                            ui.add(egui::TextEdit::singleline(&mut draft)
+                                .hint_text("Game or activity name").char_limit(80));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add_enabled(!draft.trim().is_empty() && draft.trim() != current, egui::Button::new("Save activity")).clicked() {
+                                    s.custom_activity = draft.trim().to_owned();
+                                    s.custom_activity_owner = Some(account.to_owned());
+                                    draft.clone_from(&s.custom_activity);
+                                }
+                                if ui.add_enabled(!current.is_empty(), egui::Button::new("Clear")).clicked() {
+                                    s.custom_activity.clear();
+                                    s.custom_activity_owner = None;
+                                    draft.clear();
+                                }
+                            });
+                            ui.data_mut(|data| data.insert_temp(id, draft));
+                        });
+                        spotify.show(ui, client);
+                        rich_presence.show(ui, client);
+                    }
 
                     let sounds = crate::sound::list();
                     card(ui, "Notification sound", |ui| crate::sound::settings_ui(ui, &mut s.sounds, &sounds));

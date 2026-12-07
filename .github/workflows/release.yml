@@ -72,7 +72,7 @@ jobs:
       - name: Install build and package dependencies
         run: |
           pacman -Syu --noconfirm --needed git rust \
-            glibc gcc-libs openssl ca-certificates gtk3 webkit2gtk-4.1 \
+            alsa-lib glibc gcc-libs openssl ca-certificates gtk3 webkit2gtk-4.1 \
             libappindicator glib2 libglvnd wayland libx11 libxcb \
             libxkbcommon libxkbcommon-x11 xdg-desktop-portal xdg-utils chromium
 

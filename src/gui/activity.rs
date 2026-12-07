@@ -20,6 +20,76 @@ use eframe::egui;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
+type SpotifyResult = Result<Option<(String, bool)>, String>;
+
+#[derive(Default)]
+pub struct SpotifyConnection {
+    result: Option<SpotifyResult>,
+    pending: Option<Receiver<SpotifyResult>>,
+}
+
+impl SpotifyConnection {
+    pub fn show(&mut self, ui: &mut egui::Ui, client: &mimicord::client::Client) {
+        if let Some(result) = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.try_recv().ok())
+        {
+            self.result = Some(result);
+            self.pending = None;
+        }
+        crate::settings::setting_row(
+            ui,
+            "Linked Spotify",
+            "Check the Spotify connection on your Discord account.",
+            |ui| {
+                match &self.result {
+                    Some(Ok(Some((name, enabled)))) => {
+                        ui.label(format!(
+                            "{name} · Listening activity {}",
+                            if *enabled { "on" } else { "off" }
+                        ));
+                    }
+                    Some(Ok(None)) => {
+                        ui.label("No Spotify connection.");
+                    }
+                    Some(Err(error)) => {
+                        ui.label(egui::RichText::new(error).color(crate::theme::p().red));
+                    }
+                    None => {}
+                }
+                if let Some(track) = client
+                    .store
+                    .my_id()
+                    .and_then(|id| client.store.presences.get(id))
+                    .and_then(|presence| presence.spotify.as_ref())
+                {
+                    ui.label(match &track.artist {
+                        Some(artist) => format!("Listening to {} by {artist}", track.title),
+                        None => format!("Listening to {}", track.title),
+                    });
+                }
+                if self.pending.is_some() {
+                    ui.spinner();
+                } else if ui.button("Check connection").clicked() {
+                    let (http, rt) = client.server_transport();
+                    let ctx = ui.ctx().clone();
+                    let (send, receive) = channel();
+                    self.pending = Some(receive);
+                    rt.spawn(async move {
+                        let _ = send.send(
+                            http.spotify_connection()
+                                .await
+                                .map_err(|error| error.to_string()),
+                        );
+                        ctx.request_repaint();
+                    });
+                }
+            },
+        );
+    }
+}
+
 const DETECTABLE_URL: &str = "https://discord.com/api/v10/applications/detectable";
 const POLL_SECS: u64 = 15;
 
@@ -79,7 +149,10 @@ async fn run(stop: Arc<AtomicBool>, tx: Sender<Vec<Value>>, ctx: egui::Context) 
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Builds the presence activities from a scan: at most one game + Spotify.
@@ -135,18 +208,29 @@ struct Scan {
 /// Fetches Discord's public detectable-games list: exe name -> (app id, name).
 async fn fetch_detectable() -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
-    let Ok(res) = reqwest::get(DETECTABLE_URL).await else { return map };
-    let Ok(apps) = res.json::<Vec<Value>>().await else { return map };
+    let Ok(res) = reqwest::get(DETECTABLE_URL).await else {
+        return map;
+    };
+    let Ok(apps) = res.json::<Vec<Value>>().await else {
+        return map;
+    };
     for app in &apps {
-        let (Some(id), Some(name)) = (app["id"].as_str(), app["name"].as_str()) else { continue };
+        let (Some(id), Some(name)) = (app["id"].as_str(), app["name"].as_str()) else {
+            continue;
+        };
         for exe in app["executables"].as_array().into_iter().flatten() {
             if exe["is_launcher"].as_bool() == Some(true) || exe["os"].as_str() != Some("win32") {
                 continue;
             }
             if let Some(path) = exe["name"].as_str() {
-                let base = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+                let base = path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(path)
+                    .to_ascii_lowercase();
                 if !base.is_empty() {
-                    map.entry(base).or_insert_with(|| (id.to_string(), name.to_string()));
+                    map.entry(base)
+                        .or_insert_with(|| (id.to_string(), name.to_string()));
                 }
             }
         }
@@ -178,7 +262,8 @@ fn wide_to_string(w: &[u16]) -> String {
 fn running_processes() -> (Vec<String>, HashMap<u32, String>) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
 
     let mut exes = Vec::new();
@@ -228,7 +313,8 @@ fn spotify_now_playing(pid_to_exe: &HashMap<u32, String>) -> Option<(String, Str
 fn visible_windows() -> Vec<(u32, String)> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible,
     };
 
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {

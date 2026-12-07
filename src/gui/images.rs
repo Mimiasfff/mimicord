@@ -32,6 +32,8 @@ enum State {
 }
 
 pub struct Images {
+    audio: crate::audio::Audio,
+    audio_channel: Option<String>,
     ctx: egui::Context,
     rt: Handle,
     http: reqwest::Client,
@@ -54,6 +56,8 @@ impl Images {
             .unwrap_or_default();
         let (tx, rx) = channel();
         Self {
+            audio: crate::audio::Audio::default(),
+            audio_channel: None,
             ctx,
             rt,
             http,
@@ -142,6 +146,21 @@ impl Images {
     }
 
     /// Turning images off also frees the textures already loaded.
+    pub fn show_audio(&mut self, ui: &mut egui::Ui, attachment: &mimicord::model::Attachment) -> bool {
+        self.audio.show(ui, &self.rt, attachment)
+    }
+
+    pub fn set_audio_channel(&mut self, channel: Option<&str>) {
+        if self.audio_channel.as_deref() != channel {
+            self.stop_audio();
+            self.audio_channel = channel.map(str::to_owned);
+        }
+    }
+
+    pub fn stop_audio(&mut self) {
+        self.audio.stop();
+    }
+
     pub fn set_enabled(&mut self, on: bool) {
         if !on {
             for (key, state) in &self.state {

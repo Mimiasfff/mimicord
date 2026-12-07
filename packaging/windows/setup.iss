@@ -4,11 +4,11 @@
 ; (mimicord-setup.exe), so the in-app "Update now" keeps working afterwards.
 ;
 ; Build the Windows binaries first (cargo build --locked --release --bins),
-; then: ISCC.exe /DAppVersion=0.1.10 packaging\windows\setup.iss
+; then: ISCC.exe /DAppVersion=0.1.11 packaging\windows\setup.iss
 ; Set MIMICORD_BIN_DIR if the .exe files aren't in target\release.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.10"
+  #define AppVersion "0.1.11"
 #endif
 
 #define BinDir GetEnv("MIMICORD_BIN_DIR")

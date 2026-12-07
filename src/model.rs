@@ -154,6 +154,10 @@ pub struct Attachment {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub waveform: Option<String>,
 }
 
 impl Attachment {
@@ -327,6 +331,45 @@ pub struct Poll {
     #[serde(default)]
     pub allow_multiselect: bool,
     pub results: Option<PollResults>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PollDraft {
+    pub question: String,
+    pub answers: Vec<String>,
+    pub hours: u32,
+    pub multiple: bool,
+}
+
+impl PollDraft {
+    pub fn payload(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let question = self.question.trim();
+        let answers: Vec<_> = self.answers.iter().map(|value| value.trim()).collect();
+        if !(1..=300).contains(&question.chars().count())
+            || !(2..=10).contains(&answers.len())
+            || !answers.iter().all(|answer| (1..=55).contains(&answer.chars().count()))
+            || !(1..=768).contains(&self.hours)
+        { return None; }
+        let answers: Vec<_> = answers.into_iter().map(|text| json!({"poll_media":{"text":text}})).collect();
+        Some(json!({"question":{"text":question},"answers":answers,"duration":self.hours,
+            "allow_multiselect":self.multiple,"layout_type":1}))
+    }
+}
+
+impl Poll {
+    pub fn is_open(&self) -> bool {
+        !self.results.as_ref().is_some_and(|results| results.is_finalized)
+            && self.expiry.as_deref().is_none_or(|raw| {
+                chrono::DateTime::parse_from_rfc3339(raw).is_ok_and(|end| end > chrono::Utc::now())
+            })
+    }
+
+    pub fn accepts_votes(&self, answers: &[u32]) -> bool {
+        self.is_open() && (self.allow_multiselect || answers.len() <= 1)
+            && answers.iter().enumerate().all(|(index, id)| !answers[..index].contains(id)
+                && self.answers.iter().any(|answer| answer.answer_id == *id))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -552,6 +595,24 @@ impl Presence {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn poll_drafts_validate_text_duration_and_answer_count() {
+        let mut draft = PollDraft {
+            question: "  Pick a day  ".into(),
+            answers: vec!["Monday".into(), " Friday ".into()],
+            hours: 24,
+            multiple: true,
+        };
+        let payload = draft.payload().unwrap();
+        assert_eq!(payload["question"]["text"], "Pick a day");
+        assert_eq!(payload["answers"][1]["poll_media"]["text"], "Friday");
+        draft.answers.push("  ".into());
+        assert!(draft.payload().is_none());
+        draft.answers.pop();
+        draft.hours = 769;
+        assert!(draft.payload().is_none());
+    }
 
     #[test]
     fn presence_prefers_custom_status_then_activity() {

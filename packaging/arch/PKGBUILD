@@ -1,11 +1,11 @@
 # Build from this checkout with bash build-linux.sh package.
 pkgname=mimicord
-pkgver=0.1.10
+pkgver=0.1.11
 pkgrel=1
 pkgdesc='Lightweight native chat client'
 arch=('x86_64')
 license=('custom')
-depends=('glibc' 'gcc-libs' 'openssl' 'ca-certificates' 'gtk3' 'webkit2gtk-4.1'
+depends=('alsa-lib' 'glibc' 'gcc-libs' 'openssl' 'ca-certificates' 'gtk3' 'webkit2gtk-4.1'
          'libappindicator' 'glib2' 'libglvnd' 'wayland' 'libx11' 'libxcb'
          'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal' 'xdg-utils'
          'chromium')

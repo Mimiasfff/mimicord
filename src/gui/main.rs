@@ -8,11 +8,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod activity;
+mod rich_presence;
 #[cfg(windows)]
 mod call_dock;
 #[cfg(target_os = "linux")]
 mod call_window;
 mod account_controls;
+mod audio;
 mod boost_ui;
 mod chat;
 mod emoji;
@@ -27,6 +29,7 @@ mod poll;
 mod profile;
 mod server_branding;
 mod server_manager;
+mod server_permissions;
 mod settings;
 mod sound;
 mod theme;
@@ -156,6 +159,7 @@ struct GuiApp {
     want_logout: bool,
     /// Game / Spotify activity sync (started while logged in + enabled).
     activity: Option<activity::ActivitySync>,
+    detected_activity: Vec<serde_json::Value>,
     #[cfg(windows)]
     call: call_dock::CallDock,
     #[cfg(target_os = "linux")]
@@ -185,6 +189,7 @@ impl GuiApp {
             session_token: None,
             want_logout: false,
             activity: None,
+            detected_activity: Vec::new(),
             #[cfg(windows)]
             call: call_dock::CallDock::default(),
             #[cfg(target_os = "linux")]
@@ -278,6 +283,7 @@ impl GuiApp {
         self.remember_login = false;
         // Dropping the Chat drops the Client, whose dropped receiver stops the
         // gateway task on its next send.
+        self.images.stop_audio();
         self.screen = Screen::Login(Login::default());
         self.images.set_enabled(false);
         self.images.set_enabled(self.settings.load_images);
@@ -310,6 +316,7 @@ impl eframe::App for GuiApp {
         // Stop activity sync when logged out.
         if !matches!(self.screen, Screen::Chat(_)) {
             self.activity = None;
+            self.detected_activity.clear();
         }
         if let Screen::Chat(chat) = &mut self.screen {
             chat.client.focused = focused && !self.hidden;
@@ -321,13 +328,21 @@ impl eframe::App for GuiApp {
                 self.activity = Some(activity::ActivitySync::start(&self.rt, ctx));
             } else if !want_activity && self.activity.is_some() {
                 self.activity = None; // Drop stops the poll task.
-                chat.client.set_activities(Vec::new());
+                self.detected_activity.clear();
             }
             if let Some(sync) = &self.activity
                 && let Some(acts) = sync.take()
             {
-                chat.client.set_activities(acts);
+                self.detected_activity = acts;
             }
+            let mut activities = self.detected_activity.clone();
+            let name = self.settings.custom_activity.trim();
+            if !name.is_empty() && self.settings.custom_activity_owner.as_deref() == chat.client.store.my_id() {
+                let name: String = name.chars().take(80).collect();
+                activities.retain(|activity| activity["type"] != 0);
+                activities.insert(0, serde_json::json!({"name": name, "type": 0}));
+            }
+            chat.client.set_activities(activities);
 
             // Fire notifications and flash the taskbar for DMs/mentions.
             let notes = std::mem::take(&mut chat.client.notifications);

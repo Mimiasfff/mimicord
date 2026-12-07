@@ -85,6 +85,8 @@ pub enum AppEvent {
     Profile { user_id: String, result: Result<(Value, Option<String>), String> },
     /// A background action (edit, delete, react) failed; show the reason.
     ActionFailed(String),
+    PollCreated { channel: String, result: Result<Message, String>, draft: crate::model::PollDraft },
+    PollVoted { channel: String, message: String, result: Result<(), String>, snapshot: Option<Message> },
     MessageButton { message_id: String, custom_id: String, error: Option<String> },
     BotFormSubmitted { retry: Option<Box<BotForm>>, error: Option<String> },
     AccountStatusLoaded(String),
@@ -202,6 +204,7 @@ pub struct Client {
     pub my_custom_status: Option<String>,
     /// Game / Spotify activities synced from this PC (broadcast in our presence).
     my_activities: Vec<Value>,
+    linked_spotify: Option<Value>,
     /// Saved GIFs, once loaded.
     pub gifs: Option<Vec<FavoriteGif>>,
     pub gifs_loading: bool,
@@ -223,6 +226,9 @@ pub struct Client {
     pub server_tag_saving: bool,
     pub server_tag_feedback: Option<String>,
     pub group_busy: bool,
+    pub poll_create_busy: bool,
+    pub failed_poll: Option<(String, crate::model::PollDraft)>,
+    poll_votes: HashSet<(String, String)>,
     pub group_feedback: Option<String>,
     pub created_group: Option<String>,
     pub left_group: Option<String>,
@@ -294,6 +300,7 @@ impl Client {
             status_write: Arc::new(tokio::sync::Mutex::new(())),
             my_custom_status: None,
             my_activities: Vec::new(),
+            linked_spotify: None,
             gifs: None,
             gifs_loading: false,
             gif_error: None,
@@ -311,6 +318,9 @@ impl Client {
             server_tag_saving: false,
             server_tag_feedback: None,
             group_busy: false,
+            poll_create_busy: false,
+            failed_poll: None,
+            poll_votes: HashSet::new(),
             group_feedback: None,
             created_group: None,
             left_group: None,
@@ -535,11 +545,14 @@ impl Client {
     fn set_own_presence(&mut self) {
         if let Some(me) = self.store.my_id().map(str::to_string) {
             let shown = if self.my_status == "invisible" { "offline" } else { self.my_status.as_str() };
-            let presence = self.store.presences.entry(me).or_default();
-            presence.status = shown.to_string();
-            if let Some(text) = &self.my_custom_status {
-                presence.activity = Some(text.clone());
+            let mut payload = presence_payload(shown, self.my_custom_status.as_deref(), &self.my_activities);
+            if let Some(spotify) = &self.linked_spotify
+                && let Some(activities) = payload["activities"].as_array_mut()
+            {
+                activities.retain(|activity| activity["type"] != 2 || activity["name"] != "Spotify");
+                activities.push(spotify.clone());
             }
+            self.store.presences.insert(me, crate::model::Presence::from_json(&payload));
         }
     }
 
@@ -763,6 +776,31 @@ impl Client {
                 };
                 true
             }
+            AppEvent::PollCreated { channel, result, draft } => {
+                self.poll_create_busy = false;
+                match result {
+                    Ok(poll) => {
+                        self.store.insert_message(poll);
+                        self.status.clear();
+                    }
+                    Err(error) => {
+                        self.status = format!("Couldn't create poll: {error}");
+                        self.failed_poll = Some((channel, draft));
+                    }
+                }
+                true
+            }
+            AppEvent::PollVoted { channel, message, result, snapshot } => {
+                self.poll_votes.remove(&(channel, message));
+                match result {
+                    Ok(()) => {
+                        if let Some(snapshot) = snapshot { self.store.insert_message(snapshot); }
+                        self.status = "Vote saved.".into();
+                    }
+                    Err(error) => self.status = format!("Couldn't vote: {error}"),
+                }
+                true
+            }
             AppEvent::ActionFailed(msg) => {
                 self.status = msg;
                 true
@@ -825,6 +863,15 @@ impl Client {
                 }
                 self.set_own_presence();
                 self.subscribe_members();
+                true
+            }
+            "SESSIONS_REPLACE" => {
+                self.linked_spotify = d.as_array().into_iter().flatten()
+                    .flat_map(|session| session["activities"].as_array().into_iter().flatten())
+                    .find(|activity| activity["type"] == 2 && activity["name"] == "Spotify"
+                        && activity["sync_id"].as_str().is_some_and(|id| !id.is_empty()))
+                    .cloned();
+                self.set_own_presence();
                 true
             }
             "INTERACTION_CREATE" => {
@@ -1033,6 +1080,35 @@ impl Client {
     }
 
     /// Sends a sticker to the open channel.
+    pub fn create_poll(&mut self, channel: String, draft: crate::model::PollDraft) -> bool {
+        if self.poll_create_busy || self.open.as_deref() != Some(&channel) || crate::model::sf(&channel) == 0
+            || draft.payload().is_none()
+        { return false; }
+        self.poll_create_busy = true;
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.create_poll(&channel, &draft).await.map_err(|error| error.to_string());
+            tx.send(AppEvent::PollCreated { channel, result, draft });
+        });
+        true
+    }
+
+    pub fn vote_poll(&mut self, channel: String, message: String, answers: Vec<u32>) {
+        if self.bot || self.open.as_deref() != Some(&channel)
+            || [channel.as_str(), message.as_str()].into_iter().any(|id| crate::model::sf(id) == 0)
+            || !self.store.messages.get(&channel).and_then(|messages| messages.iter().find(|entry| entry.id == message))
+                .and_then(|entry| entry.poll.as_ref()).is_some_and(|poll| poll.accepts_votes(&answers))
+            || !self.poll_votes.insert((channel.clone(), message.clone()))
+        { return; }
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = http.vote_poll(&channel, &message, &answers).await.map_err(|error| error.to_string());
+            let snapshot = if result.is_ok() { http.messages_around(&channel, &message).await.ok()
+                .and_then(|messages| messages.into_iter().find(|entry| entry.id == message)) } else { None };
+            tx.send(AppEvent::PollVoted { channel, message, result, snapshot });
+        });
+    }
+
     pub fn send_sticker(&mut self, sticker_id: String) -> bool {
         let Some(cid) = self.open.clone() else {
             self.status = "Open a channel first.".into();
